@@ -1,0 +1,83 @@
+from pydantic import BaseModel, Field
+
+
+class RegisterRequest(BaseModel):
+    username: str = Field(min_length=2, max_length=32)
+    password: str = Field(min_length=6, max_length=72)
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=32)
+    password: str = Field(min_length=1, max_length=72)
+
+
+class UserPublic(BaseModel):
+    id: str
+    username: str
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+
+class NovelCreateRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+
+
+class NovelPublic(BaseModel):
+    id: str
+    title: str
+    owner_id: str
+
+
+class NovelFilePublic(BaseModel):
+    path: str
+    content: str
+
+
+class NovelFileUpdate(BaseModel):
+    content: str
+    actor: str = Field(min_length=1, max_length=50)
+    summary: str = Field(min_length=1, max_length=500)
+
+
+class LlmProviderPublic(BaseModel):
+    id: str
+    name: str
+    base_url: str
+    requires_base_url: bool
+    models: list[str]
+
+
+class LlmModelsRequest(BaseModel):
+    provider: str = Field(min_length=1, max_length=32)
+    api_key: str | None = Field(default=None, max_length=500)
+    base_url: str | None = Field(default=None, max_length=500)
+
+
+class LlmModelsResponse(BaseModel):
+    models: list[str]
+    source: str
+
+
+class LlmTestRequest(BaseModel):
+    provider: str | None = Field(default=None, max_length=32)
+    api_key: str | None = Field(default=None, max_length=500)
+    base_url: str | None = Field(default=None, max_length=500)
+    model: str | None = Field(default=None, max_length=200)
+
+
+class LlmSettingsUpdate(BaseModel):
+    provider: str = Field(min_length=1, max_length=32)
+    api_key: str | None = Field(default=None, max_length=500)
+    base_url: str | None = Field(default=None, max_length=500)
+    model: str = Field(min_length=1, max_length=200)
+
+
+class LlmSettingsPublic(BaseModel):
+    configured: bool
+    provider: str | None = None
+    base_url: str | None = None
+    model: str | None = None
+    api_key_masked: str | None = None

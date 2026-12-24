@@ -1,0 +1,132 @@
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+
+from novel_assistant.graph_files import render_graph_file
+from novel_assistant.prompts import BUILTIN_AGENTS, main_agent_record
+from novel_assistant.storage import ensure_novel_dir, novel_dir
+
+SHARED_FILES = ("大纲.md", "世界观.md", "人物设定.md", "改动记录.md", "登记表.json")
+CHAPTER_DIR = "章节"
+GRAPH_DIR = "graphs"
+CHANGELOG_FILE = "改动记录.md"
+REGISTRY_FILE = "登记表.json"
+
+
+class WorkspaceError(Exception):
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+def _now() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def resolve_novel_path(data_dir: Path, user_id: str, novel_id: str) -> Path:
+    return novel_dir(data_dir, user_id, novel_id)
+
+
+def _safe_relative_path(relative: str) -> Path:
+    cleaned = relative.replace("\\", "/").strip().lstrip("/")
+    if not cleaned or ".." in Path(cleaned).parts:
+        raise WorkspaceError("文件路径不合法")
+    path = Path(cleaned)
+    if path.as_posix() in SHARED_FILES:
+        return path
+    if path.parts[0] == CHAPTER_DIR and len(path.parts) == 2 and path.suffix == ".md":
+        return path
+    raise WorkspaceError("只能读写共享资料或章节文件")
+
+
+def bootstrap_novel(data_dir: Path, user_id: str, novel_id: str, title: str) -> Path:
+    folder = ensure_novel_dir(data_dir, user_id, novel_id)
+    (folder / CHAPTER_DIR).mkdir(parents=True, exist_ok=True)
+    (folder / GRAPH_DIR).mkdir(parents=True, exist_ok=True)
+
+    defaults = {
+        "大纲.md": f"# 大纲\n\n《{title}》的大纲尚未撰写。\n",
+        "世界观.md": f"# 世界观\n\n《{title}》的世界观尚未撰写。\n",
+        "人物设定.md": f"# 人物设定\n\n《{title}》的人物设定尚未撰写。\n",
+        "章节/目录.md": f"# 章节目录\n\n《{title}》尚未开始分章写作。\n",
+    }
+    for relative, content in defaults.items():
+        path = folder / relative
+        if not path.exists():
+            path.write_text(content, encoding="utf-8")
+
+    changelog = folder / CHANGELOG_FILE
+    if not changelog.exists():
+        changelog.write_text(
+            f"# 改动记录\n\n- {_now()} | 系统 | 创建小说《{title}》，并初始化共享资料与五个基础子智能体\n",
+            encoding="utf-8",
+        )
+
+    registry = folder / REGISTRY_FILE
+    if not registry.exists():
+        payload = {
+            "main": main_agent_record(),
+            "agents": [{**item, "builtin": True} for item in BUILTIN_AGENTS],
+        }
+        registry.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    main = main_agent_record()
+    graph_targets = [(main["id"], main["name"], main["graph_file"])]
+    graph_targets.extend((item["id"], item["name"], item["graph_file"]) for item in BUILTIN_AGENTS)
+    for agent_id, agent_name, graph_file in graph_targets:
+        path = folder / graph_file
+        current = path.read_text(encoding="utf-8") if path.exists() else ""
+        if (not path.exists()) or "{agent_id}" in current or "{agent_name}" in current:
+            path.write_text(render_graph_file(agent_id, agent_name), encoding="utf-8")
+    return folder
+
+
+def load_registry(folder: Path) -> dict:
+    path = folder / REGISTRY_FILE
+    if not path.exists():
+        raise WorkspaceError("登记表不存在")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def read_text(folder: Path, relative: str) -> str:
+    path = folder / _safe_relative_path(relative)
+    if not path.exists():
+        raise WorkspaceError("文件不存在")
+    return path.read_text(encoding="utf-8")
+
+
+def append_changelog(folder: Path, actor: str, summary: str) -> None:
+    path = folder / CHANGELOG_FILE
+    existing = path.read_text(encoding="utf-8") if path.exists() else "# 改动记录\n\n"
+    if not existing.endswith("\n"):
+        existing += "\n"
+    path.write_text(existing + f"- {_now()} | {actor} | {summary}\n", encoding="utf-8")
+
+
+def write_shared_file(folder: Path, relative: str, content: str, actor: str, summary: str) -> str:
+    safe = _safe_relative_path(relative)
+    if safe.as_posix() in {CHANGELOG_FILE, REGISTRY_FILE}:
+        raise WorkspaceError("改动记录和登记表不能通过该接口直接覆盖")
+    path = folder / safe
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    append_changelog(folder, actor.strip() or "未知", summary.strip() or f"更新了 {safe.as_posix()}")
+    return path.read_text(encoding="utf-8")
+
+
+def read_for_agent(folder: Path, reader: str) -> dict:
+    files: dict[str, str] = {}
+    for name in ("大纲.md", "世界观.md", "人物设定.md", CHANGELOG_FILE):
+        files[name] = read_text(folder, name)
+    chapter_dir = folder / CHAPTER_DIR
+    if chapter_dir.exists():
+        for path in sorted(chapter_dir.glob("*.md")):
+            files[f"{CHAPTER_DIR}/{path.name}"] = path.read_text(encoding="utf-8")
+    return {
+        "reader": reader,
+        "files": files,
+        "changelog": files[CHANGELOG_FILE],
+        "registry": load_registry(folder),
+    }

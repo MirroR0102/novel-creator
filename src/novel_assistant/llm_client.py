@@ -1,0 +1,173 @@
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+from sqlalchemy.orm import Session
+
+from novel_assistant.crypto import decrypt_text
+from novel_assistant.models import LlmSettings
+from novel_assistant.providers import get_provider, resolve_base_url
+
+TIMEOUT = 20.0
+
+
+class LlmError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _headers(api_key: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+
+def _candidate_urls(base_url: str, path: str) -> list[str]:
+    base = base_url.rstrip("/")
+    urls = [f"{base}/{path.lstrip('/')}"]
+    if not base.endswith("/v1"):
+        urls.append(f"{base}/v1/{path.lstrip('/')}")
+    return urls
+
+
+def _error_text(payload: Any) -> str:
+    if isinstance(payload, dict):
+        error = payload.get("error", payload)
+        if isinstance(error, dict):
+            parts = [str(error.get("message") or ""), str(error.get("code") or ""), str(error.get("type") or "")]
+            return " ".join(part for part in parts if part)
+        return str(error)
+    return str(payload)
+
+
+def classify_http_error(status_code: int, payload: Any, *, context: str) -> LlmError:
+    text = _error_text(payload).lower()
+    if status_code in {401, 403} or any(token in text for token in ("invalid_api_key", "incorrect api key", "unauthorized", "authentication", "invalid key")):
+        return LlmError("invalid_key", "API Key 不正确或没有权限")
+    if any(token in text for token in ("model_not_found", "model not found", "does not exist", "invalid model", "unknown model", "模型")):
+        return LlmError("invalid_model", "模型名不正确或当前 Key 不能使用该模型")
+    if status_code == 404 and context == "chat":
+        return LlmError("invalid_model", "模型名不正确或当前 Key 不能使用该模型")
+    if status_code == 404:
+        return LlmError("invalid_base_url", "接口地址不正确或无法访问")
+    if status_code in {502, 503, 504} and not text.strip():
+        return LlmError("invalid_base_url", "接口地址不正确或无法访问")
+    if status_code >= 500:
+        return LlmError("provider_error", "服务商暂时不可用，请稍后重试")
+    return LlmError("provider_error", "连通测试失败，请检查地址、模型名和 API Key")
+
+
+def _request(method: str, urls: list[str], api_key: str, json_body: dict[str, Any] | None = None) -> tuple[int, Any, str]:
+    last_connect_error: Exception | None = None
+    last_response: tuple[int, Any, str] | None = None
+    try:
+        with httpx.Client(timeout=TIMEOUT, follow_redirects=True) as client:
+            for url in urls:
+                try:
+                    response = client.request(method, url, headers=_headers(api_key), json=json_body)
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.UnsupportedProtocol, httpx.InvalidURL) as exc:
+                    last_connect_error = exc
+                    continue
+                except httpx.TimeoutException as exc:
+                    raise LlmError("invalid_base_url", "接口地址连接超时，请检查地址是否正确") from exc
+                payload: Any
+                try:
+                    payload = response.json()
+                except ValueError:
+                    payload = {"message": response.text}
+                last_response = (response.status_code, payload, url)
+                if response.status_code != 404:
+                    return last_response
+    except LlmError:
+        raise
+    except httpx.HTTPError as exc:
+        raise LlmError("invalid_base_url", "接口地址不正确或无法访问") from exc
+
+    if last_response is not None:
+        return last_response
+    raise LlmError("invalid_base_url", "接口地址不正确或无法访问") from last_connect_error
+
+
+def list_remote_models(base_url: str, api_key: str) -> list[str]:
+    status, payload, _url = _request("GET", _candidate_urls(base_url, "models"), api_key)
+    if status >= 400:
+        raise classify_http_error(status, payload, context="models")
+    data = payload.get("data") if isinstance(payload, dict) else None
+    models: list[str] = []
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict) and item.get("id"):
+                models.append(str(item["id"]))
+            elif isinstance(item, str):
+                models.append(item)
+    if not models:
+        raise LlmError("provider_error", "服务商没有返回可用模型列表")
+    return models
+
+
+def test_chat(base_url: str, api_key: str, model: str) -> None:
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 8,
+        "temperature": 0,
+    }
+    status, payload, _url = _request("POST", _candidate_urls(base_url, "chat/completions"), api_key, body)
+    if status >= 400:
+        raise classify_http_error(status, payload, context="chat")
+    if not isinstance(payload, dict) or not payload.get("choices"):
+        raise LlmError("provider_error", "服务商返回了无法识别的测试结果")
+
+
+def chat_complete(base_url: str, api_key: str, model: str, messages: list[dict[str, str]], **kwargs: Any) -> str:
+    body: dict[str, Any] = {"model": model, "messages": messages}
+    body.update(kwargs)
+    status, payload, _url = _request("POST", _candidate_urls(base_url, "chat/completions"), api_key, body)
+    if status >= 400:
+        raise classify_http_error(status, payload, context="chat")
+    try:
+        return str(payload["choices"][0]["message"]["content"])
+    except (KeyError, IndexError, TypeError) as exc:
+        raise LlmError("provider_error", "服务商返回了无法识别的回复") from exc
+
+
+def resolve_runtime_config(
+    *,
+    provider: str | None,
+    api_key: str | None,
+    base_url: str | None,
+    model: str | None,
+    saved: LlmSettings | None,
+    fernet,
+) -> tuple[str, str, str, str]:
+    resolved_provider = (provider or (saved.provider if saved else "")).strip()
+    if not resolved_provider:
+        raise LlmError("not_configured", "请先选择服务商并保存 API Key")
+    if get_provider(resolved_provider) is None:
+        raise LlmError("invalid_provider", "不支持的服务商")
+
+    resolved_key = (api_key or "").strip()
+    if not resolved_key:
+        if saved is None:
+            raise LlmError("invalid_key", "请填写 API Key")
+        resolved_key = decrypt_text(fernet, saved.api_key_encrypted)
+
+    try:
+        resolved_base = resolve_base_url(resolved_provider, base_url or (saved.base_url if saved else None))
+    except ValueError as exc:
+        raise LlmError("invalid_base_url", str(exc)) from exc
+
+    resolved_model = (model or (saved.model if saved else "")).strip()
+    return resolved_provider, resolved_key, resolved_base, resolved_model
+
+
+def complete_for_user(db: Session, fernet, user_id: str, messages: list[dict[str, str]], **kwargs: Any) -> str:
+    saved = db.get(LlmSettings, user_id)
+    if saved is None:
+        raise LlmError("not_configured", "请先保存大模型设置")
+    api_key = decrypt_text(fernet, saved.api_key_encrypted)
+    return chat_complete(saved.base_url, api_key, saved.model, messages, **kwargs)
