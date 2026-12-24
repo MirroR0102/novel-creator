@@ -78,9 +78,43 @@ def bootstrap_novel(data_dir: Path, user_id: str, novel_id: str, title: str) -> 
     for agent_id, agent_name, graph_file in graph_targets:
         path = folder / graph_file
         current = path.read_text(encoding="utf-8") if path.exists() else ""
-        if (not path.exists()) or "{agent_id}" in current or "{agent_name}" in current:
+        if (
+            (not path.exists())
+            or "{agent_id}" in current
+            or "{agent_name}" in current
+            or "RUNTIME_HANDLER" not in current
+        ):
             path.write_text(render_graph_file(agent_id, agent_name), encoding="utf-8")
+    (folder / "对话").mkdir(parents=True, exist_ok=True)
     return folder
+
+
+def save_registry(folder: Path, payload: dict) -> None:
+    (folder / REGISTRY_FILE).write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def add_custom_agent(folder: Path, agent_id: str, name: str, role: str, prompt: str) -> dict:
+    registry = load_registry(folder)
+    existing_ids = {registry["main"]["id"], *[item["id"] for item in registry.get("agents") or []]}
+    existing_names = {item["name"] for item in registry.get("agents") or []}
+    if agent_id in existing_ids:
+        raise WorkspaceError("智能体编号已存在")
+    if name in existing_names:
+        raise WorkspaceError("已有同名子智能体")
+    graph_file = f"{GRAPH_DIR}/{agent_id}.py"
+    record = {
+        "id": agent_id,
+        "name": name,
+        "role": role,
+        "prompt": prompt,
+        "graph_file": graph_file,
+        "builtin": False,
+    }
+    registry.setdefault("agents", []).append(record)
+    save_registry(folder, registry)
+    (folder / graph_file).write_text(render_graph_file(agent_id, name), encoding="utf-8")
+    append_changelog(folder, "系统", f"新建子智能体「{name}」")
+    return record
 
 
 def load_registry(folder: Path) -> dict:

@@ -9,7 +9,7 @@ from novel_assistant.crypto import decrypt_text
 from novel_assistant.models import LlmSettings
 from novel_assistant.providers import get_provider, resolve_base_url
 
-TIMEOUT = 20.0
+TIMEOUT = 90.0
 
 
 class LlmError(Exception):
@@ -152,9 +152,7 @@ def resolve_runtime_config(
 
     resolved_key = (api_key or "").strip()
     if not resolved_key:
-        if saved is None:
-            raise LlmError("invalid_key", "请填写 API Key")
-        resolved_key = decrypt_text(fernet, saved.api_key_encrypted)
+        raise LlmError("invalid_key", "请填写 API Key")
 
     try:
         resolved_base = resolve_base_url(resolved_provider, base_url or (saved.base_url if saved else None))
@@ -165,9 +163,20 @@ def resolve_runtime_config(
     return resolved_provider, resolved_key, resolved_base, resolved_model
 
 
-def complete_for_user(db: Session, fernet, user_id: str, messages: list[dict[str, str]], **kwargs: Any) -> str:
+def ensure_llm_ready(db: Session, fernet, user_id: str) -> LlmSettings:
     saved = db.get(LlmSettings, user_id)
-    if saved is None:
+    if saved is None or not (saved.api_key_encrypted or "").strip() or not (saved.model or "").strip():
         raise LlmError("not_configured", "请先保存大模型设置")
+    try:
+        api_key = decrypt_text(fernet, saved.api_key_encrypted)
+    except ValueError as exc:
+        raise LlmError("not_configured", "请先保存大模型设置") from exc
+    if not api_key.strip():
+        raise LlmError("not_configured", "请先保存大模型设置")
+    return saved
+
+
+def complete_for_user(db: Session, fernet, user_id: str, messages: list[dict[str, str]], **kwargs: Any) -> str:
+    saved = ensure_llm_ready(db, fernet, user_id)
     api_key = decrypt_text(fernet, saved.api_key_encrypted)
     return chat_complete(saved.base_url, api_key, saved.model, messages, **kwargs)

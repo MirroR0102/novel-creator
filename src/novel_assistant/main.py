@@ -1,4 +1,8 @@
+from pathlib import Path
+
 from fastapi import FastAPI
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from novel_assistant.config import Settings
 from novel_assistant.crypto import derive_fernet, load_or_create_encryption_key
@@ -6,6 +10,8 @@ from novel_assistant.database import Base, make_engine, make_session_factory, se
 from novel_assistant.routers import auth, health, llm, novels
 from novel_assistant.storage import ensure_data_layout, load_or_create_jwt_secret
 from novel_assistant import models as _models  # noqa: F401  确保建表时注册全部模型
+
+WEB_DIR = Path(__file__).resolve().parent / "web"
 
 
 def create_app() -> FastAPI:
@@ -29,6 +35,32 @@ def create_app() -> FastAPI:
     app.include_router(auth.router)
     app.include_router(novels.router)
     app.include_router(llm.router)
+
+    @app.get("/")
+    def homepage() -> FileResponse:
+        return FileResponse(WEB_DIR / "index.html")
+
+    @app.get("/manifest.webmanifest")
+    def manifest() -> FileResponse:
+        return FileResponse(WEB_DIR / "manifest.webmanifest", media_type="application/manifest+json")
+
+    @app.get("/sw.js")
+    def service_worker() -> FileResponse:
+        return FileResponse(WEB_DIR / "sw.js", media_type="application/javascript")
+
+    @app.get("/icon.svg")
+    def icon() -> FileResponse:
+        return FileResponse(WEB_DIR / "icon.svg", media_type="image/svg+xml")
+
+    @app.get("/app.css")
+    def styles() -> FileResponse:
+        return FileResponse(WEB_DIR / "app.css", media_type="text/css")
+
+    @app.get("/app.js")
+    def script() -> FileResponse:
+        return FileResponse(WEB_DIR / "app.js", media_type="application/javascript")
+
+    app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
     return app
 
 

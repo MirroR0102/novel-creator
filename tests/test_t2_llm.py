@@ -221,6 +221,40 @@ def test_users_cannot_see_or_use_each_others_keys(client, fake_llm):
     assert bob_test.status_code == 400
 
 
+def test_settings_do_not_reuse_saved_key_when_key_omitted(client, fake_llm):
+    token = _login(client, "alice")
+    first = client.put(
+        "/api/llm/settings",
+        headers=auth_header(token),
+        json={
+            "provider": "custom",
+            "api_key": STATE.valid_key,
+            "base_url": fake_llm.base_url,
+            "model": "fake-chat",
+        },
+    )
+    assert first.status_code == 200
+    omitted = client.put(
+        "/api/llm/settings",
+        headers=auth_header(token),
+        json={
+            "provider": "custom",
+            "base_url": fake_llm.base_url,
+            "model": "fake-chat-mini",
+        },
+    )
+    assert omitted.status_code == 400
+    detail = omitted.json()["detail"]
+    message = detail["message"] if isinstance(detail, dict) else str(detail)
+    assert "Key" in message
+    listed = client.post(
+        "/api/llm/models",
+        headers=auth_header(token),
+        json={"provider": "custom", "base_url": fake_llm.base_url},
+    )
+    assert listed.status_code == 400
+
+
 def test_saved_key_not_written_into_project_files(client, fake_llm):
     token = _login(client, "alice")
     client.put(

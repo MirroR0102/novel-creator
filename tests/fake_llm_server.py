@@ -60,14 +60,129 @@ class FakeLlmHandler(BaseHTTPRequestHandler):
         if model not in STATE.models:
             self._send(404, {"error": {"message": f"model {model} not found", "code": "model_not_found"}})
             return
+        content = _fake_reply(payload.get("messages") or [])
         self._send(
             200,
             {
                 "choices": [
-                    {"message": {"role": "assistant", "content": "pong"}},
+                    {"message": {"role": "assistant", "content": content}},
                 ]
             },
         )
+
+
+def _joined_messages(messages: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    for item in messages:
+        if isinstance(item, dict):
+            parts.append(str(item.get("content") or ""))
+    return "\n".join(parts)
+
+
+def _last_user(messages: list[dict[str, Any]]) -> str:
+    for item in reversed(messages):
+        if isinstance(item, dict) and item.get("role") == "user":
+            return str(item.get("content") or "")
+    return _joined_messages(messages)
+
+
+def _system_text(messages: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    for item in messages:
+        if isinstance(item, dict) and item.get("role") == "system":
+            parts.append(str(item.get("content") or ""))
+    return "\n".join(parts)
+
+
+def _fake_reply(messages: list[dict[str, Any]]) -> str:
+    joined = _joined_messages(messages)
+    user_text = _last_user(messages)
+    system = _system_text(messages)
+    if user_text.strip() == "ping":
+        return "pong"
+    if "请为自建子智能体生成提示词" in joined:
+        return "你是「时间线」子智能体，负责整理各章时间线，发现时间冲突后写回共享资料并登记改动。"
+    spoken = user_text.split("用户说：")[-1] if "用户说：" in user_text else user_text
+    if "请给出调度计划" in user_text:
+        agents: list[str] = []
+        if "审稿" in spoken:
+            agents = ["review"]
+        elif "设计主角" in spoken and "第一章" in spoken:
+            agents = ["characters", "chapters"]
+        elif "大纲" in spoken:
+            agents = ["outline"]
+        elif "时间线" in spoken:
+            agents = ["timeline"]
+        return json.dumps({"agents": agents, "reason": "按用户需求安排子智能体"}, ensure_ascii=False)
+    if "请汇总各子智能体的结果" in user_text:
+        return "已按你的要求完成调度，相关共享文件已经更新。"
+    if "你是「大纲」" in system:
+        return json.dumps(
+            {
+                "reply": "大纲已写好。",
+                "writes": [
+                    {
+                        "path": "大纲.md",
+                        "content": "# 大纲\n\n主线：林夏踏上星河旅途。\n第一章：启程。\n",
+                        "summary": "写入全书大纲和第一章安排",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+    if "你是「人物设定」" in system:
+        name = "苏晚" if "苏晚" in user_text else "林夏"
+        return json.dumps(
+            {
+                "reply": f"人物设定已更新，主角是{name}。",
+                "writes": [
+                    {
+                        "path": "人物设定.md",
+                        "content": f"# 人物设定\n\n主角：{name}，性格冷静。\n",
+                        "summary": f"写入主角{name}的设定",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+    if "你是「分章节写作」" in system:
+        name = "苏晚" if "苏晚" in joined else "林夏"
+        chapter = "第二章" if "第二章" in user_text or "续写" in user_text else "第一章"
+        path = f"章节/{chapter}.md"
+        return json.dumps(
+            {
+                "reply": f"{chapter}已写好，主角是{name}。",
+                "writes": [
+                    {
+                        "path": path,
+                        "content": f"# {chapter}\n\n{name}站在星港，准备出发。\n",
+                        "summary": f"写入{chapter}，主角为{name}",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+    if "你是「审稿」" in system:
+        issues = []
+        if "林夏" in joined and "张三" in joined:
+            issues.append("人物设定中的主角是林夏，但章节正文写成了张三，前后矛盾。")
+        reply = "；".join(issues) if issues else "未发现明显矛盾。"
+        return json.dumps({"reply": reply, "writes": []}, ensure_ascii=False)
+    if "你是「时间线」" in system:
+        return json.dumps(
+            {
+                "reply": "时间线已整理。",
+                "writes": [
+                    {
+                        "path": "章节/目录.md",
+                        "content": "# 章节目录\n\n第一章发生在星历元年春。\n",
+                        "summary": "补记第一章时间",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+    return json.dumps({"reply": "已收到。", "writes": []}, ensure_ascii=False)
 
 
 class FakeLlmServer:

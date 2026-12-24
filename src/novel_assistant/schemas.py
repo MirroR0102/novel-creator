@@ -81,3 +81,35 @@ class LlmSettingsPublic(BaseModel):
     base_url: str | None = None
     model: str | None = None
     api_key_masked: str | None = None
+
+
+class ChatRequest(BaseModel):
+    agent_id: str = Field(min_length=1, max_length=50)
+    message: str = Field(min_length=1, max_length=8000)
+
+
+class ChatResponse(BaseModel):
+    agent_id: str
+    reply: str
+    invoked_agents: list[str]
+
+
+class ChatHistoryPublic(BaseModel):
+    agent_id: str
+    messages: list[dict]
+
+
+class GeneratePromptRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=50)
+    duty: str = Field(min_length=1, max_length=500)
+
+
+class GeneratePromptResponse(BaseModel):
+    prompt: str
+
+
+class CustomAgentCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=50)
+    role: str = Field(min_length=1, max_length=200)
+    prompt: str = Field(min_length=1, max_length=8000)
+    id: str | None = Field(default=None, max_length=50)

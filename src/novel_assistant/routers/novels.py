@@ -1,12 +1,33 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+import re
+from urllib.parse import quote
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from novel_assistant.conversations import load_history
 from novel_assistant.deps import get_current_user, get_db
+from novel_assistant.export_files import build_docx, build_txt, decode_upload
+from novel_assistant.llm_client import LlmError
 from novel_assistant.models import Novel, User
-from novel_assistant.schemas import NovelCreateRequest, NovelFilePublic, NovelFileUpdate, NovelPublic
+from novel_assistant.orchestrator import chat_with_agent, generate_agent_prompt
+from novel_assistant.schemas import (
+    ChatHistoryPublic,
+    ChatRequest,
+    ChatResponse,
+    CustomAgentCreate,
+    GeneratePromptRequest,
+    GeneratePromptResponse,
+    NovelCreateRequest,
+    NovelFilePublic,
+    NovelFileUpdate,
+    NovelPublic,
+)
 from novel_assistant.workspace import (
     WorkspaceError,
+    add_custom_agent,
     bootstrap_novel,
     load_registry,
     read_for_agent,
@@ -33,6 +54,22 @@ def _folder(request: Request, current_user: User, novel: Novel):
 
 def _raise_workspace(error: WorkspaceError) -> None:
     raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=error.message)
+
+
+def _raise_llm(error: LlmError) -> None:
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail={"code": error.code, "message": error.message},
+    )
+
+
+def _make_agent_id(raw: str | None, name: str) -> str:
+    if raw and raw.strip():
+        cleaned = re.sub(r"[^a-zA-Z0-9_-]", "", raw.strip())
+        if cleaned:
+            return cleaned
+    slug = re.sub(r"[^a-zA-Z0-9_-]", "", name)
+    return slug or f"custom_{uuid4().hex[:8]}"
 
 
 @router.get("", response_model=list[NovelPublic])
@@ -138,3 +175,140 @@ def update_file(
     except WorkspaceError as exc:
         _raise_workspace(exc)
     return NovelFilePublic(path=file_path, content=content)
+
+
+@router.post("/{novel_id}/agents/generate-prompt", response_model=GeneratePromptResponse)
+def generate_prompt(
+    novel_id: str,
+    payload: GeneratePromptRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> GeneratePromptResponse:
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        prompt = generate_agent_prompt(
+            folder=_folder(request, current_user, novel),
+            name=payload.name.strip(),
+            duty=payload.duty.strip(),
+            db=db,
+            fernet=request.app.state.fernet,
+            user_id=current_user.id,
+        )
+    except LlmError as exc:
+        _raise_llm(exc)
+    return GeneratePromptResponse(prompt=prompt)
+
+
+@router.post("/{novel_id}/agents", status_code=status.HTTP_201_CREATED)
+def create_custom_agent(
+    novel_id: str,
+    payload: CustomAgentCreate,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        return add_custom_agent(
+            _folder(request, current_user, novel),
+            _make_agent_id(payload.id, payload.name.strip()),
+            payload.name.strip(),
+            payload.role.strip(),
+            payload.prompt.strip(),
+        )
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    raise HTTPException(status_code=500, detail="无法创建子智能体")
+
+
+@router.post("/{novel_id}/chat", response_model=ChatResponse)
+def chat(
+    novel_id: str,
+    payload: ChatRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ChatResponse:
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        result = chat_with_agent(
+            folder=_folder(request, current_user, novel),
+            agent_id=payload.agent_id.strip(),
+            message=payload.message.strip(),
+            db=db,
+            fernet=request.app.state.fernet,
+            user_id=current_user.id,
+        )
+    except LlmError as exc:
+        _raise_llm(exc)
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    return ChatResponse(**result)
+
+
+@router.get("/{novel_id}/chat/{agent_id}", response_model=ChatHistoryPublic)
+def chat_history(
+    novel_id: str,
+    agent_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ChatHistoryPublic:
+    novel = _owned_novel(novel_id, current_user, db)
+    messages = load_history(_folder(request, current_user, novel), agent_id)
+    return ChatHistoryPublic(agent_id=agent_id, messages=messages)
+
+
+@router.post("/{novel_id}/import", response_model=NovelFilePublic)
+async def import_file(
+    novel_id: str,
+    request: Request,
+    target: str = Form(...),
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> NovelFilePublic:
+    novel = _owned_novel(novel_id, current_user, db)
+    raw = await file.read()
+    content = decode_upload(raw)
+    try:
+        saved = write_shared_file(
+            _folder(request, current_user, novel),
+            target,
+            content,
+            "导入",
+            f"从文件 {file.filename or '未命名'} 导入到 {target}",
+        )
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    return NovelFilePublic(path=target, content=saved)
+
+
+@router.get("/{novel_id}/export")
+def export_novel(
+    novel_id: str,
+    request: Request,
+    format: str = Query(default="txt"),
+    part: str = Query(default="all"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    novel = _owned_novel(novel_id, current_user, db)
+    folder = _folder(request, current_user, novel)
+    chosen = None if part == "all" else part
+    try:
+        if format == "txt":
+            payload = build_txt(folder, novel.title, chosen)
+            media = "text/plain; charset=utf-8"
+            filename = f"{novel.title}.txt"
+        elif format == "docx":
+            payload = build_docx(folder, novel.title, chosen)
+            media = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            filename = f"{novel.title}.docx"
+        else:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="只支持导出 txt 或 Word")
+    except FileNotFoundError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="要导出的部分不存在") from None
+    headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"}
+    return Response(content=payload, media_type=media, headers=headers)

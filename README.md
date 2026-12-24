@@ -23,6 +23,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m uvicorn novel_assistant.main:app --app-dir src --host 127.0.0.1 --port 8000
 ```
 
+网页：打开 `http://127.0.0.1:8000/`。
 健康检查：打开 `http://127.0.0.1:8000/health`。
 
 ## 快速链接
