@@ -66,6 +66,17 @@ def test_main_agent_writes_outline(client, fake_llm, data_dir: Path):
         headers=auth_header(token),
     ).json()["content"]
     assert "林夏" in outline or "星河" in outline
+    changelog = client.get(
+        f"/api/novels/{novel['id']}/files/改动记录.md",
+        headers=auth_header(token),
+    ).json()["content"]
+    assert "大纲" in changelog
+    history = client.get(
+        f"/api/novels/{novel['id']}/chat/main",
+        headers=auth_header(token),
+    ).json()["messages"]
+    assert any(item.get("kind") == "subagent" and item.get("agent_name") == "大纲" for item in history)
+    assert history[-1].get("kind") == "final"
 
 
 def test_main_agent_dispatches_multiple_sub_agents(client, fake_llm):

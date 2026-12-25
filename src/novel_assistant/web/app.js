@@ -11,6 +11,7 @@ const state = {
   settings: null,
   providers: [],
   sidebarOpen: false,
+  filesOpen: false,
   error: "",
   pendingChats: {},
   pollTimer: null,
@@ -144,18 +145,32 @@ async function selectNovel(novelId, agentId = "main", rerender = true) {
   state.agentId = agentId;
   state.view = "chat";
   state.sidebarOpen = false;
+  state.filesOpen = false;
   if (rerender) await renderShell();
 }
 
 async function renderShell() {
   const app = document.getElementById("app");
   app.innerHTML = "";
+  const showFiles = state.view === "files" && Boolean(state.novel);
+  if (!showFiles) state.filesOpen = false;
+  const drawerOpen = state.sidebarOpen || (showFiles && state.filesOpen);
   app.appendChild($(`
-    <div class="shell">
+    <div class="shell ${showFiles ? "with-files" : ""}">
+      ${drawerOpen ? '<button type="button" class="drawer-mask" id="drawer-mask" aria-label="关闭侧栏"></button>' : ""}
       <aside class="sidebar ${state.sidebarOpen ? "open" : ""}" id="sidebar"></aside>
+      ${showFiles ? `<aside class="file-rail ${state.filesOpen ? "open" : ""}" id="file-rail"></aside>` : ""}
       <main class="main" id="main"></main>
     </div>
   `));
+  const mask = app.querySelector("#drawer-mask");
+  if (mask) {
+    mask.addEventListener("click", async () => {
+      state.sidebarOpen = false;
+      state.filesOpen = false;
+      await renderShell();
+    });
+  }
   renderSidebar(app.querySelector("#sidebar"));
   await renderMain(app.querySelector("#main"));
 }
@@ -258,6 +273,7 @@ function renderSidebar(sidebar) {
   sidebar.querySelector("#open-settings").addEventListener("click", async () => {
     state.view = "settings";
     state.sidebarOpen = false;
+    state.filesOpen = false;
     await renderShell();
   });
 }
@@ -313,6 +329,7 @@ async function renderMain(main) {
     <div class="chat-head">
       <div class="row">
         <button class="btn ghost mobile-bar" id="open-sidebar">智能体</button>
+        ${state.view === "files" && state.novel ? '<button class="btn ghost files-toggle" id="open-files" type="button">文件</button>' : ""}
         <h2>${escapeHtml(title)}</h2>
       </div>
       <div class="row" id="head-actions"></div>
@@ -331,7 +348,16 @@ async function renderMain(main) {
   const openBtn = main.querySelector("#open-sidebar");
   if (openBtn) {
     openBtn.addEventListener("click", async () => {
-      state.sidebarOpen = true;
+      state.filesOpen = false;
+      state.sidebarOpen = !state.sidebarOpen;
+      await renderShell();
+    });
+  }
+  const filesBtn = main.querySelector("#open-files");
+  if (filesBtn) {
+    filesBtn.addEventListener("click", async () => {
+      state.sidebarOpen = false;
+      state.filesOpen = !state.filesOpen;
       await renderShell();
     });
   }
@@ -386,9 +412,27 @@ function historyHasAssistantReply(messages, pending) {
   const tail = turnMessages(messages, pending);
   const userIndex = tail.findIndex((item) => item.role === "user");
   if (userIndex < 0) {
-    return Boolean(pending.turnId) && tail.some((item) => item.role === "assistant");
+    return Boolean(pending.turnId) && tail.some((item) => isFinalAssistant(item));
   }
-  return tail.slice(userIndex + 1).some((item) => item.role === "assistant");
+  return tail.slice(userIndex + 1).some((item) => isFinalAssistant(item));
+}
+
+function appendChatBubble(log, item) {
+  const bubble = document.createElement("div");
+  const isUser = item.role === "user";
+  const isSub = !isUser && item.kind === "subagent";
+  bubble.className = `bubble ${isUser ? "user" : "assistant"}${isSub ? " subagent" : ""}`;
+  if (isSub && item.agent_name) {
+    const label = document.createElement("div");
+    label.className = "bubble-label";
+    label.textContent = item.agent_name;
+    bubble.appendChild(label);
+  }
+  const body = document.createElement("div");
+  fillMarkdown(body, item.content || "");
+  bubble.appendChild(body);
+  log.appendChild(bubble);
+  return bubble;
 }
 
 function paintChatLog(body, history) {
@@ -400,17 +444,9 @@ function paintChatLog(body, history) {
   if (!messages.length && !showOptimistic) {
     log.innerHTML = `<div class="empty">开始和这个智能体对话吧。</div>`;
   }
-  messages.forEach((item) => {
-    const bubble = document.createElement("div");
-    bubble.className = `bubble ${item.role === "user" ? "user" : "assistant"}`;
-    bubble.textContent = item.content;
-    log.appendChild(bubble);
-  });
+  messages.forEach((item) => appendChatBubble(log, item));
   if (showOptimistic) {
-    const bubble = document.createElement("div");
-    bubble.className = "bubble user";
-    bubble.textContent = pending.message;
-    log.appendChild(bubble);
+    appendChatBubble(log, { role: "user", content: pending.message });
   }
   const running = pending || history.status === "running";
   if (running && !historyHasAssistantReply(messages, pending || { message: "", turnId: history.turn_id })) {
@@ -527,10 +563,7 @@ function showPendingLocally(message) {
     body.innerHTML = `<div class="chat-log" id="chat-log"></div>`;
   }
   const target = body.querySelector("#chat-log");
-  const user = document.createElement("div");
-  user.className = "bubble user";
-  user.textContent = message;
-  target.appendChild(user);
+  appendChatBubble(target, { role: "user", content: message });
   const pending = document.createElement("div");
   pending.className = "bubble assistant pending";
   pending.textContent = "正在生成…";
@@ -609,55 +642,47 @@ async function sendChat() {
 async function renderFiles(main) {
   const shared = await api(`/api/novels/${state.novel.id}/shared`, { headers: authHeaders() });
   const files = Object.keys(shared.files);
-  if (!files.includes(state.filePath)) state.filePath = files[0];
+  if (!files.includes(state.filePath)) state.filePath = files[0] || "大纲.md";
   const body = main.querySelector("#chat-body");
   const actions = main.querySelector("#head-actions");
   actions.innerHTML = `
     <button class="btn secondary" id="export-txt">导出 txt</button>
+    <button class="btn secondary" id="export-md">导出 md</button>
     <button class="btn secondary" id="export-docx">导出 Word</button>
   `;
   actions.querySelector("#export-txt").addEventListener("click", () => downloadExport("txt"));
+  actions.querySelector("#export-md").addEventListener("click", () => downloadExport("md"));
   actions.querySelector("#export-docx").addEventListener("click", () => downloadExport("docx"));
-  body.innerHTML = `
-    <div class="panel-page stack">
-      <div class="file-toolbar" id="file-toolbar"></div>
-      <textarea id="file-content" ${state.filePath === "改动记录.md" ? "readonly" : ""}>${escapeHtml(shared.files[state.filePath] || "")}</textarea>
-      <div class="row">
-        ${state.filePath === "改动记录.md" ? "" : `<button class="btn" id="save-file">保存修改</button>`}
-        <label class="btn secondary">上传导入<input id="import-file" type="file" hidden /></label>
-      </div>
-    </div>
-  `;
-  const toolbar = body.querySelector("#file-toolbar");
-  files.forEach((path) => {
-    const btn = document.createElement("button");
-    btn.className = `btn ${path === state.filePath ? "" : "secondary"}`;
-    btn.textContent = path;
-    btn.addEventListener("click", async () => {
-      state.filePath = path;
-      await renderShell();
-    });
-    toolbar.appendChild(btn);
-  });
-  const save = body.querySelector("#save-file");
-  if (save) {
-    save.addEventListener("click", async () => {
-      try {
-        await api(`/api/novels/${state.novel.id}/files/${encodeURI(state.filePath)}`, {
-          method: "PUT",
-          headers: authHeaders({ "Content-Type": "application/json" }),
-          body: JSON.stringify({
-            content: body.querySelector("#file-content").value,
-            actor: "用户",
-            summary: `手动修改了 ${state.filePath}`,
-          }),
-        });
+
+  const rail = document.querySelector("#file-rail");
+  if (rail) {
+    rail.innerHTML = `
+      <div class="file-rail-head">共享资料</div>
+      <div class="file-rail-list" id="file-rail-list"></div>
+    `;
+    const list = rail.querySelector("#file-rail-list");
+    files.forEach((path) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `file-rail-item ${path === state.filePath ? "active" : ""}`;
+      btn.textContent = path;
+      btn.addEventListener("click", async () => {
+        state.filePath = path;
+        state.filesOpen = false;
         await renderShell();
-      } catch (err) {
-        setError(err.message);
-      }
+      });
+      list.appendChild(btn);
     });
   }
+
+  body.innerHTML = `
+    <article class="file-article md-body" id="file-article"></article>
+    <div class="file-actions row">
+      <label class="btn secondary">上传导入<input id="import-file" type="file" hidden /></label>
+      <span class="muted">资料只读显示；可用上传导入更新文件。</span>
+    </div>
+  `;
+  fillMarkdown(body.querySelector("#file-article"), shared.files[state.filePath] || "");
   body.querySelector("#import-file").addEventListener("change", async (event) => {
     const file = event.target.files[0];
     if (!file) return;
@@ -676,6 +701,7 @@ async function renderFiles(main) {
     }
   });
 }
+
 
 function renderCustom(body) {
   body.innerHTML = `
@@ -726,7 +752,7 @@ async function renderSettings(body) {
   const options = state.providers.map((item) => `<option value="${item.id}" ${item.id === current.provider ? "selected" : ""}>${item.name}</option>`).join("");
   body.innerHTML = `
     <div class="panel-page stack">
-      <p class="muted">当前 Key：${current.api_key_masked || "尚未保存"}。系统只保存你这次填写的 Key。</p>
+      <p class="muted">当前 Key：${current.api_key_masked || "尚未保存"}。获取可用模型时可使用已保存的 Key；保存设置时仍需填写 Key。</p>
       <label>服务商<select id="provider">${options}</select></label>
       <label id="base-url-wrap">自定义地址<input id="base-url" placeholder="https://example.com/v1" value="${escapeHtml(current.base_url || "")}" /></label>
       <label>API Key<input id="api-key" type="password" placeholder="请填写 API Key" /></label>
@@ -748,6 +774,11 @@ async function renderSettings(body) {
   };
   providerSelect.addEventListener("change", syncCustom);
   syncCustom();
+  const sourceHint = document.createElement("p");
+  sourceHint.className = "muted";
+  sourceHint.id = "models-source";
+  sourceHint.textContent = "获取模型后会显示列表来源：服务商返回或预置名单。";
+  body.querySelector("#load-models").insertAdjacentElement("afterend", sourceHint);
   body.querySelector("#load-models").addEventListener("click", async () => {
     try {
       const result = await api("/api/llm/models", {
@@ -756,6 +787,8 @@ async function renderSettings(body) {
         body: JSON.stringify(settingsPayload(body, false)),
       });
       fillModels(result.models || []);
+      const source = result.source === "remote" ? "服务商返回" : (result.source === "builtin" ? "预置名单" : (result.source || "未知"));
+      sourceHint.textContent = `模型列表来源：${source}`;
       setError("");
     } catch (err) {
       setError(err.message);
@@ -796,10 +829,59 @@ async function downloadExport(format) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = `${state.novel.title}.${format === "docx" ? "docx" : "txt"}`;
+  const ext = format === "docx" ? "docx" : (format === "md" ? "md" : "txt");
+  link.download = `${state.novel.title}.${ext}`;
   link.click();
   URL.revokeObjectURL(url);
 }
+
+function isFinalAssistant(item) {
+  return item && item.role === "assistant" && item.kind !== "subagent";
+}
+
+function renderMarkdown(source) {
+  const raw = String(source || "").replace(/\r\n/g, "\n");
+  let text = escapeHtml(raw);
+  const blocks = [];
+  text = text.replace(/```([\s\S]*?)```/g, (_, code) => {
+    const token = `@@CODEBLOCK${blocks.length}@@`;
+    blocks.push(`<pre><code>${code.replace(/^\n+/, "").replace(/\n+$/, "")}</code></pre>`);
+    return token;
+  });
+  text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  text = text.replace(/^######\s+(.+)$/gm, "<h6>$1</h6>");
+  text = text.replace(/^#####\s+(.+)$/gm, "<h5>$1</h5>");
+  text = text.replace(/^####\s+(.+)$/gm, "<h4>$1</h4>");
+  text = text.replace(/^###\s+(.+)$/gm, "<h3>$1</h3>");
+  text = text.replace(/^##\s+(.+)$/gm, "<h2>$1</h2>");
+  text = text.replace(/^#\s+(.+)$/gm, "<h1>$1</h1>");
+  text = text.replace(/^>\s?(.+)$/gm, "<blockquote>$1</blockquote>");
+  text = text.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  text = text.replace(/__([^_\n]+)__/g, "<strong>$1</strong>");
+  text = text.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+  text = text.replace(/(^|[^_])_([^_\n]+)_(?!_)/g, "$1<em>$2</em>");
+  text = text.replace(/^\s*[-*]\s+(.+)$/gm, "<li>$1</li>");
+  text = text.replace(/^\s*\d+\.\s+(.+)$/gm, "<li data-ol=\"1\">$1</li>");
+  text = text.replace(/(?:<li>.*?<\/li>\n?)+/g, (chunk) => {
+    if (chunk.includes('data-ol="1"')) {
+      return `<ol>${chunk.replace(/ data-ol="1"/g, "")}</ol>`;
+    }
+    return `<ul>${chunk}</ul>`;
+  });
+  text = text.replace(/^(?!<h\d|<ul>|<ol>|<li>|<pre>|<blockquote>|<p>|@@CODEBLOCK)(.+)$/gm, "<p>$1</p>");
+  text = text.replace(/<p><\/p>/g, "");
+  text = text.replace(/\n{2,}/g, "\n");
+  blocks.forEach((html, index) => {
+    text = text.replace(`@@CODEBLOCK${index}@@`, html);
+  });
+  return text;
+}
+
+function fillMarkdown(node, content) {
+  node.classList.add("md-body");
+  node.innerHTML = renderMarkdown(content);
+}
+
 
 function escapeHtml(value) {
   return String(value || "")

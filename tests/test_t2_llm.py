@@ -247,12 +247,30 @@ def test_settings_do_not_reuse_saved_key_when_key_omitted(client, fake_llm):
     detail = omitted.json()["detail"]
     message = detail["message"] if isinstance(detail, dict) else str(detail)
     assert "Key" in message
+
+
+def test_list_models_can_use_saved_key(client, fake_llm):
+    token = _login(client, "alice")
+    saved = client.put(
+        "/api/llm/settings",
+        headers=auth_header(token),
+        json={
+            "provider": "custom",
+            "api_key": STATE.valid_key,
+            "base_url": fake_llm.base_url,
+            "model": "fake-chat",
+        },
+    )
+    assert saved.status_code == 200
     listed = client.post(
         "/api/llm/models",
         headers=auth_header(token),
         json={"provider": "custom", "base_url": fake_llm.base_url},
     )
-    assert listed.status_code == 400
+    assert listed.status_code == 200
+    payload = listed.json()
+    assert payload["source"] == "remote"
+    assert "fake-chat" in payload["models"]
 
 
 def test_saved_key_not_written_into_project_files(client, fake_llm):

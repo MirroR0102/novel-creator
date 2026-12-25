@@ -99,6 +99,31 @@ def test_export_docx_is_valid_word_file(client):
     assert "寻找星门" in xml
 
 
+def test_export_md_matches_txt_content(client):
+    token = _login(client, "alice")
+    novel = client.post("/api/novels", json={"title": "导出MD"}, headers=auth_header(token)).json()
+    client.put(
+        f"/api/novels/{novel['id']}/files/大纲.md",
+        headers=auth_header(token),
+        json={"content": "# 大纲\n\n**重点**情节。", "actor": "用户", "summary": "写入大纲"},
+    )
+    txt = client.get(
+        f"/api/novels/{novel['id']}/export",
+        headers=auth_header(token),
+        params={"format": "txt"},
+    )
+    md = client.get(
+        f"/api/novels/{novel['id']}/export",
+        headers=auth_header(token),
+        params={"format": "md"},
+    )
+    assert txt.status_code == 200
+    assert md.status_code == 200
+    assert "markdown" in (md.headers.get("content-type") or "")
+    assert txt.content == md.content
+    assert "**重点**".encode("utf-8") in md.content
+
+
 def test_import_and_export_require_login(client):
     token = _login(client)
     novel = _create_novel(client, token)

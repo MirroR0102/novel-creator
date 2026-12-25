@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from novel_assistant.conversations import load_history, load_status
 from novel_assistant.deps import get_current_user, get_db
-from novel_assistant.export_files import build_docx, build_txt, decode_upload
+from novel_assistant.export_files import build_docx, build_md, build_txt, decode_upload
 from novel_assistant.llm_client import LlmError
 from novel_assistant.models import Novel, User
 from novel_assistant.orchestrator import chat_with_agent, generate_agent_prompt
@@ -330,12 +330,16 @@ def export_novel(
             payload = build_txt(folder, novel.title, chosen)
             media = "text/plain; charset=utf-8"
             filename = f"{novel.title}.txt"
+        elif format == "md":
+            payload = build_md(folder, novel.title, chosen)
+            media = "text/markdown; charset=utf-8"
+            filename = f"{novel.title}.md"
         elif format == "docx":
             payload = build_docx(folder, novel.title, chosen)
             media = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             filename = f"{novel.title}.docx"
         else:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="只支持导出 txt 或 Word")
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="只支持导出 txt、md 或 Word")
     except FileNotFoundError:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="要导出的部分不存在") from None
     headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"}

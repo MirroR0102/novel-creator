@@ -35,6 +35,11 @@ def build_txt(folder: Path, title: str, part: str | None = None) -> bytes:
     return collect_novel_text(folder, title, part).encode("utf-8")
 
 
+def build_md(folder: Path, title: str, part: str | None = None) -> bytes:
+    """导出为 Markdown：内容与 txt 相同，仅下载扩展名为 .md。"""
+    return build_txt(folder, title, part)
+
+
 def build_docx(folder: Path, title: str, part: str | None = None) -> bytes:
     document = Document()
     document.add_heading(title, level=0)

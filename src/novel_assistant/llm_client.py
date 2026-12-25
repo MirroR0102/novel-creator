@@ -143,6 +143,7 @@ def resolve_runtime_config(
     model: str | None,
     saved: LlmSettings | None,
     fernet,
+    allow_saved_key: bool = False,
 ) -> tuple[str, str, str, str]:
     resolved_provider = (provider or (saved.provider if saved else "")).strip()
     if not resolved_provider:
@@ -151,6 +152,11 @@ def resolve_runtime_config(
         raise LlmError("invalid_provider", "不支持的服务商")
 
     resolved_key = (api_key or "").strip()
+    if not resolved_key and allow_saved_key and saved is not None and (saved.api_key_encrypted or "").strip():
+        try:
+            resolved_key = decrypt_text(fernet, saved.api_key_encrypted).strip()
+        except ValueError as exc:
+            raise LlmError("invalid_key", "请填写 API Key") from exc
     if not resolved_key:
         raise LlmError("invalid_key", "请填写 API Key")
 

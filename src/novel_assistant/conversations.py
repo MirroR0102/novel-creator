@@ -72,15 +72,31 @@ def append_history(
     role: str,
     content: str,
     turn_id: str | None = None,
+    *,
+    kind: str | None = None,
+    agent_name: str | None = None,
 ) -> list[dict[str, str]]:
     with _lock_for(folder, agent_id):
         messages = _read_messages(folder, agent_id)
-        item = {"role": role, "content": content, "time": _now()}
+        item: dict[str, str] = {"role": role, "content": content, "time": _now()}
         if turn_id:
             item["turn_id"] = turn_id
+        if kind:
+            item["kind"] = kind
+        if agent_name:
+            item["agent_name"] = agent_name
         messages.append(item)
         _write_messages(folder, agent_id, messages)
         return messages
+
+
+def turn_has_subagent_replies(folder: Path, agent_id: str, turn_id: str) -> bool:
+    with _lock_for(folder, agent_id):
+        messages = _read_messages(folder, agent_id)
+    return any(
+        item.get("turn_id") == turn_id and item.get("kind") == "subagent"
+        for item in messages
+    )
 
 
 def remove_turn_user_message(folder: Path, agent_id: str, turn_id: str) -> None:
@@ -136,12 +152,18 @@ def load_status(folder: Path, agent_id: str) -> dict[str, str]:
     updated_at = str(payload.get("updated_at") or "")
     if status == "running" and updated_at:
         try:
-            age = (datetime.now() - datetime.strptime(updated_at, "%Y-%m-%d %H:%M:%S")).total_seconds()
+            updated = datetime.strptime(updated_at, "%Y-%m-%d %H:%M:%S")
+            age = (datetime.now() - updated).total_seconds()
+            if age > STALE_RUNNING_SECONDS:
+                return {
+                    "status": "interrupted",
+                    "progress": "生成可能已中断，请重新发送。",
+                    "turn_id": str(payload.get("turn_id") or ""),
+                    "error": "",
+                    "updated_at": updated_at,
+                }
         except ValueError:
-            age = 0
-        if age > STALE_RUNNING_SECONDS:
-            status = "interrupted"
-            payload["progress"] = "生成可能已中断，请重新发送。"
+            pass
     return {
         "status": status,
         "progress": str(payload.get("progress") or ""),

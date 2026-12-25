@@ -66,6 +66,7 @@ def list_models(
             model=None,
             saved=saved,
             fernet=request.app.state.fernet,
+            allow_saved_key=True,
         )
         try:
             models = list_remote_models(base_url, api_key)
@@ -96,6 +97,7 @@ def test_settings(
             model=payload.model,
             saved=saved,
             fernet=request.app.state.fernet,
+            allow_saved_key=True,
         )
         if not model:
             raise LlmError("invalid_model", "请选择或填写模型名")

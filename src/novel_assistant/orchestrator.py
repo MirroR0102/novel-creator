@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
-from novel_assistant.conversations import append_history, remove_turn_user_message, save_status
+from novel_assistant.conversations import append_history, remove_turn_user_message, save_status, turn_has_subagent_replies
 from novel_assistant.graph_files import render_graph_file
 from novel_assistant.llm_client import LlmError, complete_for_user, ensure_llm_ready
 from novel_assistant.workspace import WorkspaceError, ensure_novel_alive, load_registry, read_for_agent, write_shared_file
@@ -169,6 +169,7 @@ def run_main_agent(
     fernet,
     user_id: str,
     on_progress=None,
+    turn_id: str | None = None,
 ) -> dict[str, Any]:
     registry = load_registry(folder)
     main = registry["main"]
@@ -195,6 +196,17 @@ def run_main_agent(
             )
             invoked.append(agent_id)
             sub_results.append(result)
+            # 每个子智能体完成后立刻写入主对话，页面轮询时能先看到中间回复。
+            if turn_id:
+                append_history(
+                    folder,
+                    "main",
+                    "assistant",
+                    str(result.get("reply") or ""),
+                    turn_id=turn_id,
+                    kind="subagent",
+                    agent_name=str(agent.get("name") or agent_id),
+                )
         if on_progress is not None:
             on_progress("正在汇总回复")
         summary_input = json.dumps(sub_results, ensure_ascii=False, indent=2) if sub_results else "没有调用子智能体。"
@@ -263,6 +275,7 @@ def chat_with_agent(
                 fernet=fernet,
                 user_id=user_id,
                 on_progress=on_progress,
+                turn_id=turn_id,
             )
         else:
             result = run_sub_agent(
@@ -276,13 +289,15 @@ def chat_with_agent(
             )
     except Exception as exc:
         try:
-            remove_turn_user_message(folder, agent_id, turn_id)
+            # 若本轮已写出子智能体中间回复，保留用户消息和这些中间回复，便于查看进度。
+            if not turn_has_subagent_replies(folder, agent_id, turn_id):
+                remove_turn_user_message(folder, agent_id, turn_id)
             error_text = exc.message if isinstance(exc, LlmError) else "生成失败，请稍后重试"
             save_status(folder, agent_id, status="error", progress="", turn_id=turn_id, error=error_text)
         except (WorkspaceError, OSError):
             pass
         raise
-    append_history(folder, agent_id, "assistant", result["reply"], turn_id=turn_id)
+    append_history(folder, agent_id, "assistant", result["reply"], turn_id=turn_id, kind="final")
     save_status(folder, agent_id, status="done", progress="", turn_id=turn_id)
     result["turn_id"] = turn_id
     return result
