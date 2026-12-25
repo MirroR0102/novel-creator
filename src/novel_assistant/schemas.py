@@ -92,11 +92,16 @@ class ChatResponse(BaseModel):
     agent_id: str
     reply: str
     invoked_agents: list[str]
+    turn_id: str | None = None
 
 
 class ChatHistoryPublic(BaseModel):
     agent_id: str
     messages: list[dict]
+    status: str = "idle"
+    progress: str = ""
+    turn_id: str = ""
+    error: str = ""
 
 
 class GeneratePromptRequest(BaseModel):

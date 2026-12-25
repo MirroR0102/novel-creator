@@ -7,7 +7,7 @@ from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from novel_assistant.conversations import load_history
+from novel_assistant.conversations import load_history, load_status
 from novel_assistant.deps import get_current_user, get_db
 from novel_assistant.export_files import build_docx, build_txt, decode_upload
 from novel_assistant.llm_client import LlmError
@@ -256,8 +256,17 @@ def chat_history(
     db: Session = Depends(get_db),
 ) -> ChatHistoryPublic:
     novel = _owned_novel(novel_id, current_user, db)
-    messages = load_history(_folder(request, current_user, novel), agent_id)
-    return ChatHistoryPublic(agent_id=agent_id, messages=messages)
+    folder = _folder(request, current_user, novel)
+    messages = load_history(folder, agent_id)
+    current = load_status(folder, agent_id)
+    return ChatHistoryPublic(
+        agent_id=agent_id,
+        messages=messages,
+        status=current["status"],
+        progress=current["progress"],
+        turn_id=current["turn_id"],
+        error=current["error"],
+    )
 
 
 @router.post("/{novel_id}/import", response_model=NovelFilePublic)

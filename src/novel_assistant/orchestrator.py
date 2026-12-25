@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
-from novel_assistant.conversations import append_history
+from novel_assistant.conversations import append_history, remove_turn_user_message, save_status
 from novel_assistant.graph_files import render_graph_file
 from novel_assistant.llm_client import LlmError, complete_for_user, ensure_llm_ready
 from novel_assistant.workspace import load_registry, read_for_agent, write_shared_file
@@ -85,7 +85,10 @@ def run_sub_agent(
     db: Session,
     fernet,
     user_id: str,
+    on_progress=None,
 ) -> dict[str, Any]:
+    if on_progress is not None:
+        on_progress(f"正在调用「{agent['name']}」")
     context = _shared_context(folder, agent["name"])
 
     def handler(state: dict[str, Any]) -> dict[str, Any]:
@@ -164,6 +167,7 @@ def run_main_agent(
     db: Session,
     fernet,
     user_id: str,
+    on_progress=None,
 ) -> dict[str, Any]:
     registry = load_registry(folder)
     main = registry["main"]
@@ -172,6 +176,8 @@ def run_main_agent(
     sub_results: list[dict[str, Any]] = []
 
     def handler(state: dict[str, Any]) -> dict[str, Any]:
+        if on_progress is not None:
+            on_progress("正在安排要调用的子智能体")
         plan = _plan_agents(registry, message, db, fernet, user_id, context)
         for agent_id in plan:
             agent = _find_agent(registry, agent_id)
@@ -184,9 +190,12 @@ def run_main_agent(
                 db=db,
                 fernet=fernet,
                 user_id=user_id,
+                on_progress=on_progress,
             )
             invoked.append(agent_id)
             sub_results.append(result)
+        if on_progress is not None:
+            on_progress("正在汇总回复")
         summary_input = json.dumps(sub_results, ensure_ascii=False, indent=2) if sub_results else "没有调用子智能体。"
         reply = complete_for_user(
             db,
@@ -235,12 +244,43 @@ def chat_with_agent(
     if agent is None:
         raise LlmError("invalid_agent", "找不到这个智能体")
     ensure_llm_ready(db, fernet, user_id)
-    if agent_id == "main":
-        result = run_main_agent(folder=folder, message=message, db=db, fernet=fernet, user_id=user_id)
-    else:
-        result = run_sub_agent(folder=folder, agent=agent, message=message, db=db, fernet=fernet, user_id=user_id)
-    append_history(folder, agent_id, "user", message)
-    append_history(folder, agent_id, "assistant", result["reply"])
+
+    turn_id = uuid4().hex
+
+    def on_progress(text: str) -> None:
+        save_status(folder, agent_id, status="running", progress=text, turn_id=turn_id)
+
+    # 开始处理时就写入用户消息。页面或 Nginx 先超时后，刷新仍能看到这句话。
+    append_history(folder, agent_id, "user", message, turn_id=turn_id)
+    on_progress("正在生成…")
+    try:
+        if agent_id == "main":
+            result = run_main_agent(
+                folder=folder,
+                message=message,
+                db=db,
+                fernet=fernet,
+                user_id=user_id,
+                on_progress=on_progress,
+            )
+        else:
+            result = run_sub_agent(
+                folder=folder,
+                agent=agent,
+                message=message,
+                db=db,
+                fernet=fernet,
+                user_id=user_id,
+                on_progress=on_progress,
+            )
+    except Exception as exc:
+        remove_turn_user_message(folder, agent_id, turn_id)
+        error_text = exc.message if isinstance(exc, LlmError) else "生成失败，请稍后重试"
+        save_status(folder, agent_id, status="error", progress="", turn_id=turn_id, error=error_text)
+        raise
+    append_history(folder, agent_id, "assistant", result["reply"], turn_id=turn_id)
+    save_status(folder, agent_id, status="done", progress="", turn_id=turn_id)
+    result["turn_id"] = turn_id
     return result
 
 
