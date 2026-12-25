@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from datetime import datetime
 from pathlib import Path
 
@@ -13,6 +14,28 @@ CHAPTER_DIR = "章节"
 GRAPH_DIR = "graphs"
 CHANGELOG_FILE = "改动记录.md"
 REGISTRY_FILE = "登记表.json"
+
+
+def deleted_marker(folder: Path) -> Path:
+    return folder.parent / f".deleted-{folder.name}"
+
+
+def novel_was_deleted(folder: Path) -> bool:
+    return deleted_marker(folder).exists()
+
+
+def ensure_novel_alive(folder: Path) -> None:
+    if novel_was_deleted(folder):
+        raise WorkspaceError("小说已删除")
+
+
+def delete_novel_workspace(folder: Path) -> None:
+    """删除这本小说的整个文件夹，并留下删除标记，避免仍在生成的任务把文件写回来。"""
+    marker = deleted_marker(folder)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("deleted\n", encoding="utf-8")
+    if folder.exists():
+        shutil.rmtree(folder)
 
 
 class WorkspaceError(Exception):
@@ -42,6 +65,8 @@ def _safe_relative_path(relative: str) -> Path:
 
 
 def bootstrap_novel(data_dir: Path, user_id: str, novel_id: str, title: str) -> Path:
+    folder = resolve_novel_path(data_dir, user_id, novel_id)
+    ensure_novel_alive(folder)
     folder = ensure_novel_dir(data_dir, user_id, novel_id)
     (folder / CHAPTER_DIR).mkdir(parents=True, exist_ok=True)
     (folder / GRAPH_DIR).mkdir(parents=True, exist_ok=True)
@@ -90,6 +115,7 @@ def bootstrap_novel(data_dir: Path, user_id: str, novel_id: str, title: str) -> 
 
 
 def save_registry(folder: Path, payload: dict) -> None:
+    ensure_novel_alive(folder)
     (folder / REGISTRY_FILE).write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
@@ -132,6 +158,7 @@ def read_text(folder: Path, relative: str) -> str:
 
 
 def append_changelog(folder: Path, actor: str, summary: str) -> None:
+    ensure_novel_alive(folder)
     path = folder / CHANGELOG_FILE
     existing = path.read_text(encoding="utf-8") if path.exists() else "# 改动记录\n\n"
     if not existing.endswith("\n"):
@@ -140,6 +167,7 @@ def append_changelog(folder: Path, actor: str, summary: str) -> None:
 
 
 def write_shared_file(folder: Path, relative: str, content: str, actor: str, summary: str) -> str:
+    ensure_novel_alive(folder)
     safe = _safe_relative_path(relative)
     if safe.as_posix() in {CHANGELOG_FILE, REGISTRY_FILE}:
         raise WorkspaceError("改动记录和登记表不能通过该接口直接覆盖")

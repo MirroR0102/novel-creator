@@ -206,4 +206,4 @@ def test_frontend_shows_pending_chat_and_hides_gateway_html():
     assert "504" in script
     assert "looksLikeHtml" in script
     worker = (root / "src" / "novel_assistant" / "web" / "sw.js").read_text(encoding="utf-8")
-    assert "novel-assistant-v3" in worker
+    assert "novel-assistant-v4" in worker

@@ -184,12 +184,26 @@ function renderSidebar(sidebar) {
     const block = document.createElement("div");
     block.className = "novel-block";
     const open = state.expandedId === novel.id;
-    block.appendChild($(`
+    const row = document.createElement("div");
+    row.className = "novel-row";
+    row.appendChild($(`
       <button class="novel-toggle ${open ? "open" : ""}" data-novel="${novel.id}">
         <span>${escapeHtml(novel.title)}</span>
         <span>${open ? "▾" : "▸"}</span>
       </button>
     `));
+    const del = document.createElement("button");
+    del.className = "novel-delete";
+    del.type = "button";
+    del.dataset.deleteNovel = novel.id;
+    del.textContent = "删除";
+    del.title = "删除这本小说";
+    del.addEventListener("click", (event) => {
+      event.stopPropagation();
+      deleteNovel(novel.id);
+    });
+    row.appendChild(del);
+    block.appendChild(row);
     const sub = document.createElement("div");
     sub.className = `sub-list ${open ? "open" : ""}`;
     if (open) {
@@ -246,6 +260,36 @@ function renderSidebar(sidebar) {
     state.sidebarOpen = false;
     await renderShell();
   });
+}
+
+
+async function deleteNovel(novelId) {
+  const novel = state.novels.find((item) => item.id === novelId);
+  if (!novel) return;
+  const ok = window.confirm(`确定删除小说「${novel.title}」吗？删除后，这本小说的共享资料、对话记录和子智能体都会一起删除，且不能恢复。`);
+  if (!ok) return;
+  try {
+    await api(`/api/novels/${novelId}`, { method: "DELETE", headers: authHeaders() });
+    state.novels = await api("/api/novels", { headers: authHeaders() });
+    delete state.registries[novelId];
+    Object.keys(state.pendingChats).forEach((key) => {
+      if (key.startsWith(`${novelId}:`)) delete state.pendingChats[key];
+    });
+    if (state.novel && state.novel.id === novelId) {
+      state.novel = null;
+      state.agentId = "main";
+      state.view = "chat";
+      state.expandedId = "";
+      if (state.novels[0]) {
+        await selectNovel(state.novels[0].id, "main", false);
+      }
+    } else if (state.expandedId === novelId) {
+      state.expandedId = state.novel ? state.novel.id : "";
+    }
+    await renderShell();
+  } catch (err) {
+    setError(err.message);
+  }
 }
 
 async function createNovel() {

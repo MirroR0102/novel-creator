@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from novel_assistant.conversations import append_history, remove_turn_user_message, save_status
 from novel_assistant.graph_files import render_graph_file
 from novel_assistant.llm_client import LlmError, complete_for_user, ensure_llm_ready
-from novel_assistant.workspace import load_registry, read_for_agent, write_shared_file
+from novel_assistant.workspace import WorkspaceError, ensure_novel_alive, load_registry, read_for_agent, write_shared_file
 
 
 def parse_json_object(text: str) -> dict[str, Any] | None:
@@ -51,6 +51,7 @@ def _find_agent(registry: dict, agent_id: str) -> dict[str, Any] | None:
 
 
 def _invoke_graph(folder: Path, agent: dict[str, Any], state: dict[str, Any], handler) -> dict[str, Any]:
+    ensure_novel_alive(folder)
     graph_file = folder / agent["graph_file"]
     if not graph_file.exists():
         graph_file.write_text(render_graph_file(agent["id"], agent["name"]), encoding="utf-8")
@@ -274,9 +275,12 @@ def chat_with_agent(
                 on_progress=on_progress,
             )
     except Exception as exc:
-        remove_turn_user_message(folder, agent_id, turn_id)
-        error_text = exc.message if isinstance(exc, LlmError) else "生成失败，请稍后重试"
-        save_status(folder, agent_id, status="error", progress="", turn_id=turn_id, error=error_text)
+        try:
+            remove_turn_user_message(folder, agent_id, turn_id)
+            error_text = exc.message if isinstance(exc, LlmError) else "生成失败，请稍后重试"
+            save_status(folder, agent_id, status="error", progress="", turn_id=turn_id, error=error_text)
+        except (WorkspaceError, OSError):
+            pass
         raise
     append_history(folder, agent_id, "assistant", result["reply"], turn_id=turn_id)
     save_status(folder, agent_id, status="done", progress="", turn_id=turn_id)

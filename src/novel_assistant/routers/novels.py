@@ -29,6 +29,7 @@ from novel_assistant.workspace import (
     WorkspaceError,
     add_custom_agent,
     bootstrap_novel,
+    delete_novel_workspace,
     load_registry,
     read_for_agent,
     read_text,
@@ -96,6 +97,24 @@ def create_novel(
     db.refresh(novel)
     bootstrap_novel(request.app.state.settings.resolved_data_dir(), current_user.id, novel.id, title)
     return novel
+
+
+@router.delete("/{novel_id}")
+def delete_novel(
+    novel_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    novel = _owned_novel(novel_id, current_user, db)
+    folder = resolve_novel_path(request.app.state.settings.resolved_data_dir(), current_user.id, novel.id)
+    try:
+        delete_novel_workspace(folder)
+    except OSError as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="删除小说文件失败") from exc
+    db.delete(novel)
+    db.commit()
+    return {"ok": True, "id": novel_id}
 
 
 @router.get("/{novel_id}", response_model=NovelPublic)

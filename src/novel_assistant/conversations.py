@@ -5,6 +5,8 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
+from novel_assistant.workspace import ensure_novel_alive
+
 CHAT_DIR = "对话"
 STALE_RUNNING_SECONDS = 20 * 60
 
@@ -30,6 +32,7 @@ def chat_path(folder: Path, agent_id: str) -> Path:
     safe_id = "".join(ch for ch in agent_id if ch.isalnum() or ch in {"_", "-"})
     if not safe_id:
         raise ValueError("智能体编号不合法")
+    ensure_novel_alive(folder)
     path = folder / CHAT_DIR
     path.mkdir(parents=True, exist_ok=True)
     return path / f"{safe_id}.json"
@@ -109,6 +112,7 @@ def save_status(
         "error": error,
         "updated_at": _now(),
     }
+    ensure_novel_alive(folder)
     with _lock_for(folder, agent_id):
         status_path(folder, agent_id).write_text(
             json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
