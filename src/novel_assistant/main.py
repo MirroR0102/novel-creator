@@ -5,6 +5,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from novel_assistant.config import Settings
+from novel_assistant.conversations import interrupt_unfinished_runs
 from novel_assistant.crypto import derive_fernet, load_or_create_encryption_key
 from novel_assistant.database import Base, make_engine, make_session_factory, session_dependency
 from novel_assistant.routers import auth, health, llm, novels
@@ -22,6 +23,8 @@ def create_app() -> FastAPI:
         raise RuntimeError("生产环境必须通过环境变量设置 JWT_SECRET 和 ENCRYPTION_KEY")
     settings.jwt_secret = load_or_create_jwt_secret(data_dir, settings.jwt_secret)
     settings.encryption_key = load_or_create_encryption_key(data_dir, settings.encryption_key)
+    # 启动时把上次进程没跑完、仍是 running 的对话标成已中断，页面提示重新发送。
+    interrupt_unfinished_runs(data_dir)
 
     engine = make_engine(data_dir / "app.db")
     Base.metadata.create_all(engine)

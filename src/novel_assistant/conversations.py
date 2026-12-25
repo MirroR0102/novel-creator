@@ -276,3 +276,46 @@ def begin_turn(
             json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
         )
     return True
+
+
+INTERRUPTED_PROGRESS = "生成可能已中断，请重新发送。"
+
+
+def interrupt_unfinished_runs(data_dir: Path) -> int:
+    """服务刚启动时调用：把上次进程留下、仍标记为 running 的对话改成 interrupted。
+
+    生成跑在本进程的后台线程里，进程刚启动时不可能还有本进程的生成在跑，
+    所以此时看到的 running（包括被主智能体调用而运行中的子智能体对话）都是上次没跑完的。
+    只改状态文件，不改对话记录，已经写入的用户消息和中间回复都保留。
+    done、error、idle 等其他状态不动。返回改动的对话数。
+    """
+    users_root = Path(data_dir) / "users"
+    if not users_root.is_dir():
+        return 0
+    changed = 0
+    for path in sorted(users_root.glob(f"*/novels/*/{CHAT_DIR}/*.status.json")):
+        folder = path.parent.parent
+        agent_id = path.name[: -len(".status.json")]
+        try:
+            with _lock_for(folder, agent_id):
+                if not path.exists():
+                    continue
+                try:
+                    payload = _read_json_with_retry(path)
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if not isinstance(payload, dict) or str(payload.get("status") or "") != "running":
+                    continue
+                updated = {
+                    "status": "interrupted",
+                    "progress": INTERRUPTED_PROGRESS,
+                    "turn_id": str(payload.get("turn_id") or ""),
+                    "error": "",
+                    "updated_at": _now(),
+                }
+                _atomic_write(path, json.dumps(updated, ensure_ascii=False, indent=2) + "\n")
+                changed += 1
+        except OSError:
+            # 单个状态文件读写失败不应阻止服务启动。
+            continue
+    return changed
