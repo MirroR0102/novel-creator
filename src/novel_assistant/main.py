@@ -18,6 +18,8 @@ def create_app() -> FastAPI:
     settings = Settings()
     data_dir = settings.resolved_data_dir()
     ensure_data_layout(data_dir)
+    if settings.is_production() and (not settings.jwt_secret.strip() or not settings.encryption_key.strip()):
+        raise RuntimeError("生产环境必须通过环境变量设置 JWT_SECRET 和 ENCRYPTION_KEY")
     settings.jwt_secret = load_or_create_jwt_secret(data_dir, settings.jwt_secret)
     settings.encryption_key = load_or_create_encryption_key(data_dir, settings.encryption_key)
 

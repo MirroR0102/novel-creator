@@ -12,12 +12,16 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    app_env: str = "development"
     jwt_secret: str = ""
     jwt_expire_minutes: int = 60 * 24 * 7
     encryption_key: str = ""
     data_dir: Path = PROJECT_ROOT / "data"
     host: str = "127.0.0.1"
     port: int = 8000
+
+    def is_production(self) -> bool:
+        return self.app_env.strip().lower() == "production"
 
     def resolved_data_dir(self) -> Path:
         path = Path(self.data_dir)
