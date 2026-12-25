@@ -12,7 +12,7 @@ from novel_assistant.deps import get_current_user, get_db
 from novel_assistant.export_files import build_docx, build_md, build_txt, decode_upload
 from novel_assistant.llm_client import LlmError
 from novel_assistant.models import Novel, User
-from novel_assistant.orchestrator import chat_with_agent, generate_agent_prompt
+from novel_assistant.orchestrator import ChatBusyError, generate_agent_prompt, prepare_chat_turn, start_chat_turn_in_background
 from novel_assistant.schemas import (
     ChatHistoryPublic,
     ChatRequest,
@@ -241,7 +241,7 @@ def create_custom_agent(
     raise HTTPException(status_code=500, detail="无法创建子智能体")
 
 
-@router.post("/{novel_id}/chat", response_model=ChatResponse)
+@router.post("/{novel_id}/chat", response_model=ChatResponse, status_code=status.HTTP_202_ACCEPTED)
 def chat(
     novel_id: str,
     payload: ChatRequest,
@@ -249,21 +249,36 @@ def chat(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> ChatResponse:
+    """接收一条对话并在后台生成，立即返回 202。进度和回复通过 GET 对话记录轮询获取。"""
     novel = _owned_novel(novel_id, current_user, db)
+    agent_id = payload.agent_id.strip()
+    message = payload.message.strip()
+    folder = _folder(request, current_user, novel)
     try:
-        result = chat_with_agent(
-            folder=_folder(request, current_user, novel),
-            agent_id=payload.agent_id.strip(),
-            message=payload.message.strip(),
+        turn_id = prepare_chat_turn(
+            folder=folder,
+            agent_id=agent_id,
+            message=message,
             db=db,
             fernet=request.app.state.fernet,
             user_id=current_user.id,
         )
+    except ChatBusyError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message) from None
     except LlmError as exc:
         _raise_llm(exc)
     except WorkspaceError as exc:
         _raise_workspace(exc)
-    return ChatResponse(**result)
+    start_chat_turn_in_background(
+        session_factory=request.app.state.session_factory,
+        folder=folder,
+        agent_id=agent_id,
+        message=message,
+        turn_id=turn_id,
+        fernet=request.app.state.fernet,
+        user_id=current_user.id,
+    )
+    return ChatResponse(agent_id=agent_id, reply="", invoked_agents=[], turn_id=turn_id, accepted=True, status="running")
 
 
 @router.get("/{novel_id}/chat/{agent_id}", response_model=ChatHistoryPublic)

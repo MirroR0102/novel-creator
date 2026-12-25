@@ -32,6 +32,7 @@ def create_app() -> FastAPI:
     app.state.engine = engine
     app.state.fernet = derive_fernet(settings.encryption_key)
     app.state.get_db = session_dependency(session_factory)
+    app.state.session_factory = session_factory
 
     app.include_router(health.router)
     app.include_router(auth.router)

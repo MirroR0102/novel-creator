@@ -2,17 +2,32 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import re
+import threading
+import time
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
-from novel_assistant.conversations import append_history, remove_turn_user_message, save_status, turn_has_subagent_replies
+from novel_assistant.conversations import append_history, begin_turn, save_status
 from novel_assistant.graph_files import render_graph_file
 from novel_assistant.llm_client import LlmError, complete_for_user, ensure_llm_ready
 from novel_assistant.workspace import WorkspaceError, ensure_novel_alive, load_registry, read_for_agent, write_shared_file
+
+logger = logging.getLogger(__name__)
+
+DELEGATED_KIND = "delegated"
+DELEGATED_PROGRESS = "主智能体正在调用本智能体，正在生成…"
+BUSY_MESSAGE = "这个对话正在生成中，请等当前回复完成后再发送。"
+
+
+class ChatBusyError(Exception):
+    def __init__(self, message: str = BUSY_MESSAGE) -> None:
+        super().__init__(message)
+        self.message = message
 
 
 def parse_json_object(text: str) -> dict[str, Any] | None:
@@ -185,15 +200,21 @@ def run_main_agent(
             agent = _find_agent(registry, agent_id)
             if agent is None:
                 continue
-            result = run_sub_agent(
-                folder=folder,
-                agent=agent,
-                message=message,
-                db=db,
-                fernet=fernet,
-                user_id=user_id,
-                on_progress=on_progress,
-            )
+            sub_turn = _begin_delegated_turn(folder, agent, message, turn_id)
+            try:
+                result = run_sub_agent(
+                    folder=folder,
+                    agent=agent,
+                    message=message,
+                    db=db,
+                    fernet=fernet,
+                    user_id=user_id,
+                    on_progress=on_progress,
+                )
+            except Exception as exc:
+                _finish_delegated_turn(folder, agent_id, sub_turn, error=exc)
+                raise
+            _finish_delegated_turn(folder, agent_id, sub_turn, reply=str(result.get("reply") or ""))
             invoked.append(agent_id)
             sub_results.append(result)
             # 每个子智能体完成后立刻写入主对话，页面轮询时能先看到中间回复。
@@ -243,7 +264,44 @@ def run_main_agent(
     }
 
 
-def chat_with_agent(
+def _begin_delegated_turn(folder: Path, agent: dict[str, Any], message: str, main_turn_id: str | None) -> str:
+    """主智能体调用子智能体前，在该子智能体自己的对话里记下转交的用户原话，并标记为运行中。"""
+    sub_turn = f"delegated-{main_turn_id or uuid4().hex}-{uuid4().hex[:8]}"
+    while not begin_turn(
+        folder,
+        agent["id"],
+        sub_turn,
+        user_message=message,
+        progress=DELEGATED_PROGRESS,
+        kind=DELEGATED_KIND,
+        agent_name="主智能体",
+    ):
+        # 用户正在直接和这个子智能体对话时，等那一轮结束再写入，避免两轮交错。
+        ensure_novel_alive(folder)
+        time.sleep(0.3)
+    return sub_turn
+
+
+def _finish_delegated_turn(
+    folder: Path,
+    agent_id: str,
+    sub_turn: str,
+    *,
+    reply: str | None = None,
+    error: Exception | None = None,
+) -> None:
+    try:
+        if error is None:
+            append_history(folder, agent_id, "assistant", reply or "", turn_id=sub_turn, kind="final")
+            save_status(folder, agent_id, status="done", progress="", turn_id=sub_turn)
+        else:
+            error_text = error.message if isinstance(error, LlmError) else "生成失败，请稍后重试"
+            save_status(folder, agent_id, status="error", progress="", turn_id=sub_turn, error=error_text)
+    except (WorkspaceError, OSError):
+        pass
+
+
+def prepare_chat_turn(
     *,
     folder: Path,
     agent_id: str,
@@ -251,21 +309,41 @@ def chat_with_agent(
     db: Session,
     fernet,
     user_id: str,
-) -> dict[str, Any]:
+) -> str:
+    """校验并接收这一轮：写入用户消息、标记运行中，然后立刻返回 turn_id。
+
+    同一对话正在生成时抛出 ChatBusyError，不会重复写入。
+    """
     registry = load_registry(folder)
     agent = _find_agent(registry, agent_id)
     if agent is None:
         raise LlmError("invalid_agent", "找不到这个智能体")
     ensure_llm_ready(db, fernet, user_id)
-
     turn_id = uuid4().hex
+    if not begin_turn(folder, agent_id, turn_id, user_message=message, progress="正在生成…"):
+        raise ChatBusyError()
+    return turn_id
+
+
+def execute_chat_turn(
+    *,
+    folder: Path,
+    agent_id: str,
+    message: str,
+    turn_id: str,
+    db: Session,
+    fernet,
+    user_id: str,
+) -> dict[str, Any]:
+    """执行已经接收的这一轮生成。失败时保留用户消息和已写出的中间回复，并记录失败原因。"""
+    registry = load_registry(folder)
+    agent = _find_agent(registry, agent_id)
+    if agent is None:
+        raise LlmError("invalid_agent", "找不到这个智能体")
 
     def on_progress(text: str) -> None:
         save_status(folder, agent_id, status="running", progress=text, turn_id=turn_id)
 
-    # 开始处理时就写入用户消息。页面或 Nginx 先超时后，刷新仍能看到这句话。
-    append_history(folder, agent_id, "user", message, turn_id=turn_id)
-    on_progress("正在生成…")
     try:
         if agent_id == "main":
             result = run_main_agent(
@@ -289,9 +367,6 @@ def chat_with_agent(
             )
     except Exception as exc:
         try:
-            # 若本轮已写出子智能体中间回复，保留用户消息和这些中间回复，便于查看进度。
-            if not turn_has_subagent_replies(folder, agent_id, turn_id):
-                remove_turn_user_message(folder, agent_id, turn_id)
             error_text = exc.message if isinstance(exc, LlmError) else "生成失败，请稍后重试"
             save_status(folder, agent_id, status="error", progress="", turn_id=turn_id, error=error_text)
         except (WorkspaceError, OSError):
@@ -301,6 +376,83 @@ def chat_with_agent(
     save_status(folder, agent_id, status="done", progress="", turn_id=turn_id)
     result["turn_id"] = turn_id
     return result
+
+
+def run_chat_turn_in_background(
+    *,
+    session_factory,
+    folder: Path,
+    agent_id: str,
+    message: str,
+    turn_id: str,
+    fernet,
+    user_id: str,
+) -> None:
+    """在后台线程里执行这一轮。使用独立的数据库会话，失败原因写入状态文件供页面轮询。"""
+    db = session_factory()
+    try:
+        execute_chat_turn(
+            folder=folder,
+            agent_id=agent_id,
+            message=message,
+            turn_id=turn_id,
+            db=db,
+            fernet=fernet,
+            user_id=user_id,
+        )
+    except Exception as exc:  # noqa: BLE001  失败原因已写入状态文件
+        logger.info("后台生成结束但未成功：%s", exc)
+        try:
+            from novel_assistant.conversations import load_status
+
+            current = load_status(folder, agent_id)
+            if current.get("status") == "running" and current.get("turn_id") == turn_id:
+                error_text = exc.message if isinstance(exc, LlmError) else "生成失败，请稍后重试"
+                save_status(folder, agent_id, status="error", progress="", turn_id=turn_id, error=error_text)
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        db.close()
+
+
+def start_chat_turn_in_background(**kwargs) -> threading.Thread:
+    thread = threading.Thread(
+        target=run_chat_turn_in_background,
+        kwargs=kwargs,
+        name=f"novel-chat-{kwargs.get('turn_id', '')[:8]}",
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
+def chat_with_agent(
+    *,
+    folder: Path,
+    agent_id: str,
+    message: str,
+    db: Session,
+    fernet,
+    user_id: str,
+) -> dict[str, Any]:
+    """同步执行一轮对话（接收后立即执行）。网页接口改为后台执行，这里保留给需要同步结果的调用。"""
+    turn_id = prepare_chat_turn(
+        folder=folder,
+        agent_id=agent_id,
+        message=message,
+        db=db,
+        fernet=fernet,
+        user_id=user_id,
+    )
+    return execute_chat_turn(
+        folder=folder,
+        agent_id=agent_id,
+        message=message,
+        turn_id=turn_id,
+        db=db,
+        fernet=fernet,
+        user_id=user_id,
+    )
 
 
 def generate_agent_prompt(

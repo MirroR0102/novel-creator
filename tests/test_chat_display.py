@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import auth_header, login, register
+from tests.conftest import auth_header, login, register, wait_for_chat
 from tests.fake_llm_server import STATE, FakeLlmServer
 
 
@@ -100,9 +100,10 @@ def test_user_message_is_saved_before_generation_finishes(client, fake_llm, monk
     assert messages[0]["content"] == "请设计主角"
     assert payload["status"] == "running"
     assert "正在" in payload["progress"]
-    assert response.status_code == 200
+    assert response.status_code == 202
     holder = {"response": response}
 
+    wait_for_chat(client, token, novel["id"], "characters")
     done = client.get(
         f"/api/novels/{novel['id']}/chat/characters",
         headers=auth_header(token),
@@ -165,12 +166,13 @@ def test_main_agent_progress_names_sub_agent(client, fake_llm, monkeypatch, data
         raise observed["error"]
     history = observed["history"]
     seen.append(history["progress"])
-    assert response.status_code == 200
+    assert response.status_code == 202
     assert history["status"] == "running"
     assert "大纲" in history["progress"]
     assert any(item["role"] == "user" and item["content"] == "帮我写一个大纲" for item in history["messages"])
     assert not any(item["role"] == "assistant" for item in history["messages"])
 
+    wait_for_chat(client, token, novel["id"], "main")
     done = client.get(
         f"/api/novels/{novel['id']}/chat/main",
         headers=auth_header(token),
@@ -192,7 +194,8 @@ def test_second_chat_does_not_duplicate_previous_user_message(client, fake_llm):
             headers=auth_header(token),
             json={"agent_id": "characters", "message": "请设计主角"},
         )
-        assert response.status_code == 200
+        assert response.status_code == 202
+        wait_for_chat(client, token, novel["id"], "characters")
     messages = client.get(
         f"/api/novels/{novel['id']}/chat/characters",
         headers=auth_header(token),
@@ -224,7 +227,7 @@ def test_frontend_shows_pending_chat_and_hides_gateway_html():
     assert "flex-direction: row" not in css
     assert "md-body" in css
     worker = (root / "src" / "novel_assistant" / "web" / "sw.js").read_text(encoding="utf-8")
-    assert "novel-assistant-v7" in worker
+    assert "novel-assistant-v8" in worker
 
 def test_subagent_reply_appears_before_main_summary_finishes(client, fake_llm, monkeypatch, data_dir: Path):
     token = _setup_user(client, fake_llm)
@@ -273,7 +276,7 @@ def test_subagent_reply_appears_before_main_summary_finishes(client, fake_llm, m
     watcher.join(timeout=15)
     if "error" in observed:
         raise observed["error"]
-    assert response.status_code == 200
+    assert response.status_code == 202
     assert observed["status"]["status"] == "running"
     assert summary_calls["count"] == 1
     messages = observed["messages"]
@@ -281,6 +284,7 @@ def test_subagent_reply_appears_before_main_summary_finishes(client, fake_llm, m
     assert any(item.get("kind") == "subagent" and item.get("agent_name") == "大纲" for item in messages)
     assert not any(item.get("kind") == "final" for item in messages)
 
+    wait_for_chat(client, token, novel["id"], "main")
     done = client.get(
         f"/api/novels/{novel['id']}/chat/main",
         headers=auth_header(token),

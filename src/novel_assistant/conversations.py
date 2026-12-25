@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
+import time
+from uuid import uuid4
 from datetime import datetime
 from pathlib import Path
 
@@ -16,6 +19,36 @@ _locks_guard = threading.Lock()
 
 def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    """先写临时文件再替换，避免轮询读到写了一半的内容。"""
+    tmp = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    for attempt in range(50):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            # Windows 上目标文件正被读取时替换可能暂时失败，稍等再试。
+            if attempt == 49:
+                tmp.unlink(missing_ok=True)
+                raise
+            time.sleep(0.02)
+
+
+def _read_json_with_retry(path: Path):
+    last_error: Exception | None = None
+    for attempt in range(20):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except PermissionError as exc:
+            last_error = exc
+            time.sleep(0.02)
+        except json.JSONDecodeError as exc:
+            last_error = exc
+            time.sleep(0.02)
+    raise last_error  # type: ignore[misc]
 
 
 def _lock_for(folder: Path, agent_id: str) -> threading.Lock:
@@ -47,7 +80,7 @@ def _read_messages(folder: Path, agent_id: str) -> list[dict[str, str]]:
     path = chat_path(folder, agent_id)
     if not path.exists():
         return []
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = _read_json_with_retry(path)
     messages = payload.get("messages") if isinstance(payload, dict) else payload
     if not isinstance(messages, list):
         return []
@@ -55,9 +88,9 @@ def _read_messages(folder: Path, agent_id: str) -> list[dict[str, str]]:
 
 
 def _write_messages(folder: Path, agent_id: str, messages: list[dict[str, str]]) -> None:
-    chat_path(folder, agent_id).write_text(
+    _atomic_write(
+        chat_path(folder, agent_id),
         json.dumps({"agent_id": agent_id, "messages": messages}, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
     )
 
 
@@ -130,9 +163,9 @@ def save_status(
     }
     ensure_novel_alive(folder)
     with _lock_for(folder, agent_id):
-        status_path(folder, agent_id).write_text(
+        _atomic_write(
+            status_path(folder, agent_id),
             json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
         )
     return payload
 
@@ -143,7 +176,7 @@ def load_status(folder: Path, agent_id: str) -> dict[str, str]:
     if not path.exists():
         return idle
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = _read_json_with_retry(path)
     except (OSError, json.JSONDecodeError):
         return idle
     if not isinstance(payload, dict):
@@ -171,3 +204,75 @@ def load_status(folder: Path, agent_id: str) -> dict[str, str]:
         "error": str(payload.get("error") or ""),
         "updated_at": updated_at,
     }
+
+
+def _status_is_active(payload: dict) -> bool:
+    if str(payload.get("status") or "") != "running":
+        return False
+    updated_at = str(payload.get("updated_at") or "")
+    if updated_at:
+        try:
+            updated = datetime.strptime(updated_at, "%Y-%m-%d %H:%M:%S")
+            if (datetime.now() - updated).total_seconds() > STALE_RUNNING_SECONDS:
+                return False
+        except ValueError:
+            pass
+    return True
+
+
+def _read_status_raw(folder: Path, agent_id: str) -> dict:
+    path = status_path(folder, agent_id)
+    if not path.exists():
+        return {}
+    try:
+        payload = _read_json_with_retry(path)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def is_running(folder: Path, agent_id: str) -> bool:
+    with _lock_for(folder, agent_id):
+        return _status_is_active(_read_status_raw(folder, agent_id))
+
+
+def begin_turn(
+    folder: Path,
+    agent_id: str,
+    turn_id: str,
+    *,
+    user_message: str | None = None,
+    progress: str = "正在生成…",
+    kind: str | None = None,
+    agent_name: str | None = None,
+    only_if_idle: bool = True,
+) -> bool:
+    """原子地占用这个对话，并可写入本轮用户消息。
+
+    同一对话已在生成且未超时时，only_if_idle 为真则返回 False，不写入任何内容。
+    """
+    ensure_novel_alive(folder)
+    with _lock_for(folder, agent_id):
+        if only_if_idle and _status_is_active(_read_status_raw(folder, agent_id)):
+            return False
+        if user_message is not None:
+            messages = _read_messages(folder, agent_id)
+            item: dict[str, str] = {"role": "user", "content": user_message, "time": _now(), "turn_id": turn_id}
+            if kind:
+                item["kind"] = kind
+            if agent_name:
+                item["agent_name"] = agent_name
+            messages.append(item)
+            _write_messages(folder, agent_id, messages)
+        payload = {
+            "status": "running",
+            "progress": progress,
+            "turn_id": turn_id,
+            "error": "",
+            "updated_at": _now(),
+        }
+        _atomic_write(
+            status_path(folder, agent_id),
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        )
+    return True

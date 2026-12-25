@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import auth_header, login, register
+from tests.conftest import auth_header, login, register, wait_for_chat
 from tests.fake_llm_server import STATE, FakeLlmServer
 
 
@@ -57,10 +57,12 @@ def test_main_agent_writes_outline(client, fake_llm, data_dir: Path):
         headers=auth_header(token),
         json={"agent_id": "main", "message": "帮我写一个大纲"},
     )
-    assert response.status_code == 200
+    assert response.status_code == 202
     payload = response.json()
     assert payload["agent_id"] == "main"
-    assert "outline" in payload["invoked_agents"]
+    assert payload["accepted"] is True
+    done = wait_for_chat(client, token, novel["id"], "main")
+    assert done["status"] == "done"
     outline = client.get(
         f"/api/novels/{novel['id']}/files/大纲.md",
         headers=auth_header(token),
@@ -87,9 +89,11 @@ def test_main_agent_dispatches_multiple_sub_agents(client, fake_llm):
         headers=auth_header(token),
         json={"agent_id": "main", "message": "设计主角并写出第一章"},
     )
-    assert response.status_code == 200
-    payload = response.json()
-    assert payload["invoked_agents"][:2] == ["characters", "chapters"]
+    assert response.status_code == 202
+    done = wait_for_chat(client, token, novel["id"], "main")
+    assert done["status"] == "done"
+    sub_names = [item.get("agent_name") for item in done["messages"] if item.get("kind") == "subagent"]
+    assert sub_names[:2] == ["人物设定", "分章节写作"]
     characters = client.get(
         f"/api/novels/{novel['id']}/files/人物设定.md",
         headers=auth_header(token),
@@ -100,7 +104,8 @@ def test_main_agent_dispatches_multiple_sub_agents(client, fake_llm):
     ).json()["content"]
     assert "林夏" in characters
     assert "林夏" in chapter
-    assert payload["reply"]
+    assert done["messages"][-1]["content"]
+    assert done["messages"][-1].get("kind") == "final"
 
 
 def test_direct_chat_with_characters_agent(client, fake_llm):
@@ -111,11 +116,13 @@ def test_direct_chat_with_characters_agent(client, fake_llm):
         headers=auth_header(token),
         json={"agent_id": "characters", "message": "请设计主角"},
     )
-    assert response.status_code == 200
+    assert response.status_code == 202
     payload = response.json()
     assert payload["agent_id"] == "characters"
-    assert payload["invoked_agents"] == ["characters"]
-    assert "人物设定" in payload["reply"] or "林夏" in payload["reply"]
+    done = wait_for_chat(client, token, novel["id"], "characters")
+    assert done["status"] == "done"
+    reply = done["messages"][-1]["content"]
+    assert "人物设定" in reply or "林夏" in reply
 
 
 def test_sub_agents_share_updated_character_setting(client, fake_llm):
@@ -126,13 +133,15 @@ def test_sub_agents_share_updated_character_setting(client, fake_llm):
         headers=auth_header(token),
         json={"agent_id": "characters", "message": "把主角改成苏晚"},
     )
-    assert first.status_code == 200
+    assert first.status_code == 202
+    assert wait_for_chat(client, token, novel["id"], "characters")["status"] == "done"
     second = client.post(
         f"/api/novels/{novel['id']}/chat",
         headers=auth_header(token),
         json={"agent_id": "chapters", "message": "请续写第二章"},
     )
-    assert second.status_code == 200
+    assert second.status_code == 202
+    assert wait_for_chat(client, token, novel["id"], "chapters")["status"] == "done"
     chapter = client.get(
         f"/api/novels/{novel['id']}/files/章节/第二章.md",
         headers=auth_header(token),
@@ -159,9 +168,11 @@ def test_review_agent_points_out_contradiction(client, fake_llm):
         headers=auth_header(token),
         json={"agent_id": "review", "message": "请审稿，检查前后矛盾"},
     )
-    assert response.status_code == 200
-    assert "矛盾" in response.json()["reply"]
-    assert "林夏" in response.json()["reply"] or "张三" in response.json()["reply"]
+    assert response.status_code == 202
+    done = wait_for_chat(client, token, novel["id"], "review")
+    reply = done["messages"][-1]["content"]
+    assert "矛盾" in reply
+    assert "林夏" in reply or "张三" in reply
 
 
 def test_generate_custom_agent_prompt(client, fake_llm):
@@ -223,15 +234,17 @@ def test_custom_agent_can_be_called_directly_and_by_main(client, fake_llm):
         headers=auth_header(token),
         json={"agent_id": "timeline", "message": "请整理时间线"},
     )
-    assert direct.status_code == 200
+    assert direct.status_code == 202
     assert direct.json()["agent_id"] == "timeline"
+    assert wait_for_chat(client, token, novel["id"], "timeline")["status"] == "done"
     main = client.post(
         f"/api/novels/{novel['id']}/chat",
         headers=auth_header(token),
         json={"agent_id": "main", "message": "请让时间线子智能体整理各章时间"},
     )
-    assert main.status_code == 200
-    assert "timeline" in main.json()["invoked_agents"]
+    assert main.status_code == 202
+    done = wait_for_chat(client, token, novel["id"], "main")
+    assert any(item.get("kind") == "subagent" and item.get("agent_name") == "时间线" for item in done["messages"])
 
 
 def test_chat_history_persists(client, fake_llm):
@@ -242,6 +255,7 @@ def test_chat_history_persists(client, fake_llm):
         headers=auth_header(token),
         json={"agent_id": "characters", "message": "请设计主角"},
     )
+    wait_for_chat(client, token, novel["id"], "characters")
     history = client.get(
         f"/api/novels/{novel['id']}/chat/characters",
         headers=auth_header(token),
@@ -272,7 +286,7 @@ def test_chat_without_llm_settings_does_not_leave_unfinished_user_message(client
     assert history.json()["messages"] == []
 
 
-def test_failed_chat_does_not_leave_unfinished_user_message(client, fake_llm):
+def test_failed_chat_keeps_user_message_and_reports_reason(client, fake_llm):
     token = _setup_user(client, fake_llm)
     novel = _create_novel(client, token)
     fake_llm.stop()
@@ -281,13 +295,14 @@ def test_failed_chat_does_not_leave_unfinished_user_message(client, fake_llm):
         headers=auth_header(token),
         json={"agent_id": "characters", "message": "请设计主角"},
     )
-    assert response.status_code == 400
-    history = client.get(
-        f"/api/novels/{novel['id']}/chat/characters",
-        headers=auth_header(token),
-    )
-    assert history.status_code == 200
-    assert history.json()["messages"] == []
+    assert response.status_code == 202
+    done = wait_for_chat(client, token, novel["id"], "characters")
+    assert done["status"] == "error"
+    assert done["error"]
+    messages = done["messages"]
+    assert len(messages) == 1
+    assert messages[0]["role"] == "user"
+    assert messages[0]["content"] == "请设计主角"
 
 
 def test_user_b_cannot_read_user_a_chat(client, fake_llm):

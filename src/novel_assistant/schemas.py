@@ -90,9 +90,11 @@ class ChatRequest(BaseModel):
 
 class ChatResponse(BaseModel):
     agent_id: str
-    reply: str
-    invoked_agents: list[str]
+    reply: str = ""
+    invoked_agents: list[str] = []
     turn_id: str | None = None
+    accepted: bool = True
+    status: str = "running"
 
 
 class ChatHistoryPublic(BaseModel):

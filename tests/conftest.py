@@ -1,4 +1,5 @@
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -35,3 +36,17 @@ def login(client: TestClient, username: str, password: str = "password123"):
 
 def auth_header(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
+
+
+def wait_for_chat(client: TestClient, token: str, novel_id: str, agent_id: str, timeout: float = 20.0) -> dict:
+    """后台生成：等到这个对话不再处于 running，返回对话记录。"""
+    deadline = time.time() + timeout
+    last: dict = {}
+    while time.time() < deadline:
+        response = client.get(f"/api/novels/{novel_id}/chat/{agent_id}", headers=auth_header(token))
+        assert response.status_code == 200
+        last = response.json()
+        if last.get("status") not in {"running"}:
+            return last
+        time.sleep(0.05)
+    raise AssertionError(f"对话在 {timeout} 秒内没有结束：{last.get('status')} {last.get('progress')}")

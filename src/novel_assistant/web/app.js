@@ -15,6 +15,8 @@ const state = {
   error: "",
   pendingChats: {},
   pollTimer: null,
+  viewWatchTimer: null,
+  viewWatchSignature: "",
 };
 
 const $ = (html) => {
@@ -421,11 +423,18 @@ function appendChatBubble(log, item) {
   const bubble = document.createElement("div");
   const isUser = item.role === "user";
   const isSub = !isUser && item.kind === "subagent";
-  bubble.className = `bubble ${isUser ? "user" : "assistant"}${isSub ? " subagent" : ""}`;
+  const isDelegated = isUser && item.kind === "delegated";
+  bubble.className = `bubble ${isUser ? "user" : "assistant"}${isSub ? " subagent" : ""}${isDelegated ? " delegated" : ""}`;
   if (isSub && item.agent_name) {
     const label = document.createElement("div");
     label.className = "bubble-label";
     label.textContent = item.agent_name;
+    bubble.appendChild(label);
+  }
+  if (isDelegated) {
+    const label = document.createElement("div");
+    label.className = "bubble-label";
+    label.textContent = "主智能体转交的用户原话";
     bubble.appendChild(label);
   }
   const body = document.createElement("div");
@@ -459,6 +468,11 @@ function paintChatLog(body, history) {
     bubble.className = "bubble assistant pending";
     bubble.textContent = history.progress || "生成可能已中断，请重新发送。";
     log.appendChild(bubble);
+  } else if (history.status === "error" && !pending) {
+    const bubble = document.createElement("div");
+    bubble.className = "bubble assistant pending failed";
+    bubble.textContent = `生成失败：${history.error || "请稍后重试"}`;
+    log.appendChild(bubble);
   }
   body.scrollTop = body.scrollHeight;
 }
@@ -467,6 +481,55 @@ function syncSendButton() {
   const send = document.querySelector("#send-chat");
   if (!send) return;
   send.disabled = Boolean(pendingForCurrent());
+}
+
+function historySignature(history) {
+  const messages = history.messages || [];
+  const last = messages.length ? messages[messages.length - 1] : null;
+  return [messages.length, last ? last.time : "", history.status || "", history.progress || "", history.turn_id || "", history.error || ""].join("|");
+}
+
+function ensureViewWatch() {
+  if (state.viewWatchTimer) return;
+  state.viewWatchTimer = setInterval(() => {
+    watchCurrentChat().catch(() => {});
+  }, 1500);
+}
+
+async function watchCurrentChat() {
+  // 即使用户没有在这个对话里发送，也要发现主智能体转交过来、正在运行的一轮。
+  if (!state.novel || state.view !== "chat" || !state.token) return;
+  const novelId = state.novel.id;
+  const agentId = state.agentId;
+  const key = chatKey(novelId, agentId);
+  if (state.pendingChats[key]) return;
+  let history;
+  try {
+    history = await api(`/api/novels/${novelId}/chat/${agentId}`, { headers: authHeaders() });
+  } catch {
+    return;
+  }
+  if (!state.novel || state.novel.id !== novelId || state.agentId !== agentId || state.view !== "chat") return;
+  if (state.pendingChats[key]) return;
+  if (history.status === "running") {
+    const lastUser = [...(history.messages || [])].reverse().find((item) => item.role === "user");
+    state.pendingChats[key] = {
+      novelId,
+      agentId,
+      message: lastUser ? lastUser.content : "",
+      turnId: history.turn_id || (lastUser && lastUser.turn_id) || "",
+      progress: history.progress || "正在生成…",
+      notice: "",
+      delegated: Boolean(lastUser && lastUser.kind === "delegated"),
+    };
+    ensurePolling();
+  }
+  const signature = historySignature(history);
+  if (signature === state.viewWatchSignature) return;
+  state.viewWatchSignature = signature;
+  const body = document.querySelector("#chat-body");
+  if (body) paintChatLog(body, history);
+  syncSendButton();
 }
 
 async function renderChat(body) {
@@ -488,7 +551,9 @@ async function renderChat(body) {
   if (pending && historyHasAssistantReply(history.messages, pending)) {
     delete state.pendingChats[key];
   }
+  state.viewWatchSignature = historySignature(history);
   paintChatLog(body, history);
+  ensureViewWatch();
   const send = document.querySelector("#send-chat");
   const input = document.querySelector("#chat-input");
   send.addEventListener("click", sendChat);
@@ -609,11 +674,11 @@ async function sendChat() {
       headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ agent_id: agentId, message }),
     });
+    // 后台生成：发送接口只表示已接收。保持等待状态，由轮询显示过程和结果。
     if (result && result.turn_id && state.pendingChats[key]) state.pendingChats[key].turnId = result.turn_id;
-    delete state.pendingChats[key];
-    stopPollingIfIdle();
+    ensurePolling();
     if (state.novel && state.novel.id === novelId && state.agentId === agentId && state.view === "chat") {
-      await renderShell();
+      await pollPendingChats().catch(() => {});
     }
   } catch (err) {
     const gateway = err.gateway || err.name === "TypeError";
@@ -632,7 +697,7 @@ async function sendChat() {
     stopPollingIfIdle();
     if (state.novel && state.novel.id === novelId && state.agentId === agentId && state.view === "chat") {
       await renderShell();
-      setError(err.message);
+      setError(err.status === 409 ? (err.message || "这个对话正在生成中，请等当前回复完成后再发送。") : err.message);
       const again = document.querySelector("#chat-input");
       if (again && !again.value) again.value = message;
     }
