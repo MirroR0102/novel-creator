@@ -326,8 +326,8 @@ async function createNovel() {
 async function renderMain(main) {
   const title = currentTitle();
   main.innerHTML = `
-    <div class="chat-head">
-      <div class="row">
+    <div class="chat-head${state.view === "files" && state.novel ? " files-head" : ""}">
+      <div class="row head-left">
         <button class="btn ghost mobile-bar" id="open-sidebar">智能体</button>
         ${state.view === "files" && state.novel ? '<button class="btn ghost files-toggle" id="open-files" type="button">文件</button>' : ""}
         <h2>${escapeHtml(title)}</h2>

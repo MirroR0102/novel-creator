@@ -224,7 +224,7 @@ def test_frontend_shows_pending_chat_and_hides_gateway_html():
     assert "flex-direction: row" not in css
     assert "md-body" in css
     worker = (root / "src" / "novel_assistant" / "web" / "sw.js").read_text(encoding="utf-8")
-    assert "novel-assistant-v6" in worker
+    assert "novel-assistant-v7" in worker
 
 def test_subagent_reply_appears_before_main_summary_finishes(client, fake_llm, monkeypatch, data_dir: Path):
     token = _setup_user(client, fake_llm)

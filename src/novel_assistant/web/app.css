@@ -143,3 +143,40 @@ label.btn { display: inline-flex; align-items: center; }
   }
   .chat-body { padding-bottom: 8px; }
 }
+
+/* 窄屏共享资料顶栏：按钮一行在上，标题单独一整行在下并左对齐。对话页顶栏不受影响。 */
+@media (max-width: 899px) {
+  .chat-head.files-head {
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      "agents files . exports"
+      "title title title title";
+    align-items: center;
+    column-gap: 6px;
+    row-gap: 8px;
+  }
+  .chat-head.files-head > .head-left { display: contents; }
+  .chat-head.files-head #open-sidebar { grid-area: agents; }
+  .chat-head.files-head #open-files { grid-area: files; }
+  .chat-head.files-head h2 {
+    grid-area: title;
+    justify-self: start;
+    text-align: left;
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+  .chat-head.files-head #head-actions {
+    grid-area: exports;
+    justify-self: end;
+    flex-wrap: nowrap;
+    gap: 4px;
+  }
+  .chat-head.files-head .btn {
+    padding: 7px 8px;
+    font-size: 13px;
+    border-radius: 10px;
+    white-space: nowrap;
+  }
+}
