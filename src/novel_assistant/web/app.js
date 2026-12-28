@@ -280,7 +280,40 @@ function renderAuth(mode = "login") {
   });
 }
 
+function resetAppState() {
+  if (state.pollTimer) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+  if (state.viewWatchTimer) {
+    clearInterval(state.viewWatchTimer);
+    state.viewWatchTimer = null;
+  }
+  state.novels = [];
+  state.registries = {};
+  state.expandedId = "";
+  state.novel = null;
+  state.agentId = "main";
+  state.filePath = "大纲.md";
+  state.chapterPath = "";
+  state.chapterEditing = false;
+  state.chapterDraft = "";
+  state.chapterOriginal = "";
+  state.chapterMtime = 0;
+  state.chapterHistoryOpen = false;
+  state.chapterHistoryPreview = "";
+  state.view = "chat";
+  state.settings = null;
+  state.sidebarOpen = false;
+  state.filesOpen = false;
+  state.error = "";
+  state.pendingChats = {};
+  state.viewWatchSignature = "";
+}
+
 async function loadApp() {
+  // 换账号或重新进入时先清掉上一个会话的小说、对话与章节状态，避免顶栏残留旧内容。
+  resetAppState();
   state.novels = await api("/api/novels", { headers: authHeaders() });
   state.settings = await api("/api/llm/settings", { headers: authHeaders() });
   if (!state.novel && state.novels[0]) {
@@ -456,7 +489,8 @@ function renderSidebar(sidebar) {
   sidebar.querySelector("#logout").addEventListener("click", async () => {
     if (!(await confirmDiscardChapterEdit())) return;
     closeGearMenu();
-    resetChapterEdit();
+    resetAppState();
+    state.user = null;
     localStorage.removeItem("token");
     state.token = "";
     renderAuth();

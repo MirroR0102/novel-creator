@@ -49,6 +49,20 @@ def test_settings_page_has_back_button():
     assert 'id="settings-back"' in script
 
 
+def test_account_switch_clears_previous_session_state():
+    script = (WEB / "app.js").read_text(encoding="utf-8")
+    assert "function resetAppState" in script
+    load_start = script.index("async function loadApp")
+    load_body = script[load_start: script.index("async function selectNovel")]
+    assert "resetAppState();" in load_body
+    logout_start = script.index('sidebar.querySelector("#logout")')
+    logout_body = script[logout_start: logout_start + 400]
+    assert "resetAppState();" in logout_body
+    reset_body = script[script.index("function resetAppState"): load_start]
+    for field in ["state.novels = []", "state.novel = null", "state.registries = {}", "state.pendingChats = {}", "state.settings = null"]:
+        assert field in reset_body
+
+
 def test_layout_constraints_still_hold():
     script = (WEB / "app.js").read_text(encoding="utf-8")
     css = (WEB / "app.css").read_text(encoding="utf-8")

@@ -250,3 +250,4 @@
 - 设置页返回：顶栏 `#head-actions` 在设置视图显示「← 返回」按钮（无小说时也能回到欢迎卡）。
 - 智能体开场介绍：对话无消息时 `paintChatLog` 渲染 `agentIntroHtml()`（`.agent-intro` 卡片）替代「开始和这个智能体对话吧」：名称 + 职能 + 第一人称自述 + 能力列表（`AGENT_INTROS` 覆盖 main / outline / world / characters / chapters / review），自建子智能体用登记表里的名称与职能拼出介绍；发出第一条消息时 `showPendingLocally` 移除 `.agent-intro`。
 - `sw.js` 缓存 v19 → v20，6 个测试文件同步；新增 `test_part9_onboarding.py`（欢迎卡、模型拦截与发送守卫、开场介绍、设置返回、约束检查）。新增 CSS：`.welcome*`、`.model-tip`、`.agent-intro*`。
+- 账号切换状态残留修复：新增 `resetAppState()`（清空 novels/registries/当前小说/对话挂起/章节状态/设置/视图/定时器），`loadApp()` 开头与退出登录时调用，避免同一页面退出后登录/注册另一账号时顶栏残留上一账号的小说标题；`sw.js` 缓存 v20 → v21，`test_part9_onboarding.py` 补充断言。
