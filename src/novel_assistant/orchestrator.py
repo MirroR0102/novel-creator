@@ -12,11 +12,20 @@ from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
+from novel_assistant import memory
 from novel_assistant.conversations import append_history, begin_turn, save_status
 from novel_assistant.graph_files import render_graph_file
 from novel_assistant.llm_client import LlmError, complete_for_user, ensure_llm_ready
 from novel_assistant.stream_parse import JsonReplyStreamExtractor
-from novel_assistant.workspace import WorkspaceError, ensure_novel_alive, load_registry, read_for_agent, write_shared_file
+from novel_assistant.workspace import (
+    CHANGELOG_FILE,
+    CHAPTER_DIR,
+    WorkspaceError,
+    ensure_novel_alive,
+    load_registry,
+    read_for_agent,
+    write_shared_file,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +36,12 @@ BUSY_MESSAGE = "这个对话正在生成中，请等当前回复完成后再发�
 DELEGATED_WAIT_SECONDS = 300.0
 # 流式输出期间刷新状态文件 updated_at 的最小间隔（秒），避免长回复被误判为已中断。
 STATUS_TOUCH_INTERVAL_SECONDS = 30.0
+# 共享资料注入模型的总字数上限，防止小说写长后每次调用都把整本书塞进 prompt。
+SHARED_CONTEXT_MAX_CHARS = 30000
+SHARED_DOC_MAX_CHARS = 6000
+SHARED_CHANGELOG_CHARS = 2500
+SHARED_REGISTRY_MAX_CHARS = 4000
+SHARED_CATALOG_MAX_CHARS = 3000
 
 
 class ChatBusyError(Exception):
@@ -53,11 +68,77 @@ def parse_json_object(text: str) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
+def _history_block(folder: Path, agent_id: str, turn_id: str | None) -> str:
+    """读取某智能体的对话记忆；失败时退回空串，不能因此中断本轮生成。"""
+    try:
+        return memory.build_history_block(folder, agent_id, exclude_turn_id=turn_id)
+    except Exception:  # noqa: BLE001
+        logger.warning("读取对话记忆失败：%s", agent_id, exc_info=True)
+        return ""
+
+
+def _refresh_memory(folder: Path, agent_id: str, db: Session, fernet, user_id: str) -> None:
+    """把滑出最近窗口的旧对话并入滚动摘要；失败只记日志。"""
+    try:
+        memory.refresh_summary(
+            folder,
+            agent_id,
+            complete=lambda messages: complete_for_user(db, fernet, user_id, messages),
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("刷新对话摘要失败：%s", agent_id, exc_info=True)
+
+
+def _tail_clip(text: str, limit: int) -> str:
+    """保留开头标题和最近的条目，用于改动记录这种只关心最新内容的文件。"""
+    if len(text) <= limit:
+        return text
+    lines = text.splitlines(keepends=True)
+    head = lines[0].strip() + "\n" if lines and lines[0].startswith("#") else ""
+    note = "……（更早的条目已省略）\n"
+    budget = limit - len(head) - len(note)
+    if budget <= 0:
+        return memory.clip_text(text, limit)
+    return head + note + text[-budget:]
+
+
 def _shared_context(folder: Path, reader: str) -> str:
     shared = read_for_agent(folder, reader)
-    parts = [f"当前阅读者：{reader}", "【登记表】", json.dumps(shared["registry"], ensure_ascii=False, indent=2)]
-    for name, content in shared["files"].items():
-        parts.append(f"【{name}】\n{content}")
+    parts: list[str] = [f"当前阅读者：{reader}"]
+    registry_text = json.dumps(shared["registry"], ensure_ascii=False, indent=2)
+    parts.append("【登记表】\n" + memory.clip_text(registry_text, SHARED_REGISTRY_MAX_CHARS))
+    files = shared["files"]
+    for name in ("大纲.md", "人物设定.md", "世界观.md"):
+        content = files.get(name)
+        if content is None:
+            continue
+        parts.append(f"【{name}】\n" + memory.clip_text(content, SHARED_DOC_MAX_CHARS))
+    catalog_name = f"{CHAPTER_DIR}/目录.md"
+    catalog = files.get(catalog_name)
+    if catalog is not None:
+        parts.append(f"【{catalog_name}】\n" + memory.clip_text(catalog, SHARED_CATALOG_MAX_CHARS))
+    changelog = files.get(CHANGELOG_FILE)
+    if changelog is not None:
+        parts.append(f"【{CHANGELOG_FILE}】\n" + _tail_clip(changelog, SHARED_CHANGELOG_CHARS))
+    used = sum(len(part) + 2 for part in parts)
+    remaining = max(0, SHARED_CONTEXT_MAX_CHARS - used)
+    chapters = sorted(
+        (name for name in files if name.startswith(f"{CHAPTER_DIR}/") and name != catalog_name),
+        reverse=True,
+    )
+    omitted: list[str] = []
+    for name in chapters:
+        header = f"【{name}】\n"
+        if remaining <= len(header) + 200:
+            omitted.append(name)
+            continue
+        body = memory.clip_text(files[name], remaining - len(header) - 2)
+        section = header + body
+        parts.append(section)
+        remaining -= len(section) + 2
+    if omitted:
+        names = "、".join(name.split("/", 1)[-1] for name in omitted)
+        parts.append(f"【篇幅所限未附上的章节】{names}")
     return "\n\n".join(parts)
 
 
@@ -108,10 +189,13 @@ def run_sub_agent(
     user_id: str,
     on_progress=None,
     on_delta=None,
+    turn_id: str | None = None,
 ) -> dict[str, Any]:
     if on_progress is not None:
         on_progress(f"正在调用「{agent['name']}」")
     context = _shared_context(folder, agent["name"])
+    history = _history_block(folder, agent["id"], turn_id)
+    history_section = f"之前的对话：\n{history}\n\n" if history else ""
 
     def handler(state: dict[str, Any]) -> dict[str, Any]:
         prompt = (
@@ -119,6 +203,7 @@ def run_sub_agent(
             "你必须只输出 JSON，不要输出其他文字。格式为："
             '{"reply":"给用户看的回复","writes":[{"path":"人物设定.md","content":"完整新内容","summary":"改了什么"}]}。'
             "如果不需要改文件，writes 用空数组。path 只能是 大纲.md、世界观.md、人物设定.md 或 章节/某章.md。\n\n"
+            f"{history_section}"
             f"共享资料：\n{context}\n\n用户说：{message}"
         )
         messages = [
@@ -159,11 +244,20 @@ def run_sub_agent(
     }
 
 
-def _plan_agents(registry: dict, message: str, db: Session, fernet, user_id: str, context: str) -> list[str]:
+def _plan_agents(
+    registry: dict,
+    message: str,
+    db: Session,
+    fernet,
+    user_id: str,
+    context: str,
+    history: str = "",
+) -> list[str]:
     catalog = [
         {"id": item["id"], "name": item["name"], "role": item["role"]}
         for item in registry.get("agents") or []
     ]
+    history_section = f"之前的对话：\n{history}\n\n" if history else ""
     raw = complete_for_user(
         db,
         fernet,
@@ -177,6 +271,7 @@ def _plan_agents(registry: dict, message: str, db: Session, fernet, user_id: str
                     '{"agents":["outline"],"reason":"..." }。'
                     "agents 里填写登记表中的子智能体 id，按执行顺序排列；如果不需要子智能体，返回空数组。\n"
                     f"可调用的子智能体：{json.dumps(catalog, ensure_ascii=False)}\n"
+                    f"{history_section}"
                     f"共享资料摘要：\n{context[:4000]}\n"
                     f"用户说：{message}"
                 ),
@@ -204,13 +299,15 @@ def run_main_agent(
     registry = load_registry(folder)
     main = registry["main"]
     context = _shared_context(folder, main["name"])
+    history = _history_block(folder, "main", turn_id)
+    history_section = f"之前的对话：\n{history}\n\n" if history else ""
     invoked: list[str] = []
     sub_results: list[dict[str, Any]] = []
 
     def handler(state: dict[str, Any]) -> dict[str, Any]:
         if on_progress is not None:
             on_progress("正在安排要调用的子智能体")
-        plan = _plan_agents(registry, message, db, fernet, user_id, context)
+        plan = _plan_agents(registry, message, db, fernet, user_id, context, history)
         for agent_id in plan:
             agent = _find_agent(registry, agent_id)
             if agent is None:
@@ -225,11 +322,13 @@ def run_main_agent(
                     fernet=fernet,
                     user_id=user_id,
                     on_progress=on_progress,
+                    turn_id=sub_turn,
                 )
             except Exception as exc:
                 _finish_delegated_turn(folder, agent_id, sub_turn, error=exc)
                 raise
             _finish_delegated_turn(folder, agent_id, sub_turn, reply=str(result.get("reply") or ""))
+            _refresh_memory(folder, agent_id, db, fernet, user_id)
             invoked.append(agent_id)
             sub_results.append(result)
             # 每个子智能体完成后立刻写入主对话，页面轮询时能先看到中间回复。
@@ -257,7 +356,7 @@ def run_main_agent(
                 {
                     "role": "user",
                     "content": (
-                        f"请汇总各子智能体的结果，直接用中文回复用户。\n用户原话：{message}\n"
+                        f"请汇总各子智能体的结果，直接用中文回复用户。\n{history_section}用户原话：{message}\n"
                         f"子智能体结果：\n{summary_input}"
                     ),
                 },
@@ -432,6 +531,7 @@ def execute_chat_turn(
                 user_id=user_id,
                 on_progress=on_progress,
                 on_delta=on_delta,
+                turn_id=turn_id,
             )
     except Exception as exc:
         error_text = exc.message if isinstance(exc, LlmError) else "生成失败，请稍后重试"
@@ -445,6 +545,8 @@ def execute_chat_turn(
     save_status(folder, agent_id, status="done", progress="", turn_id=turn_id)
     result["turn_id"] = turn_id
     emit({"type": "done", "turn_id": turn_id, "agent_id": agent_id, "reply": result["reply"]})
+    # 回复已经推给页面，这里再更新滚动摘要；多一次调用只发生在旧对话滑出最近窗口时。
+    _refresh_memory(folder, agent_id, db, fernet, user_id)
     return result
 
 
