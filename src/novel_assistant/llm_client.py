@@ -11,6 +11,22 @@ from novel_assistant.providers import get_provider, resolve_base_url
 
 TIMEOUT = 90.0
 
+# 某些 HTTP 代理在无法解析上游域名时会返回 502/503/504，并带上连接失败的文字；
+# 这类响应说明是接口地址不可达，而不是服务商暂时故障。
+_CONNECT_FAILURE_HINTS = (
+    "connect failed",
+    "connection refused",
+    "connection reset",
+    "connection timed out",
+    "getaddrinfo",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "no such host",
+    "不知道这样的主机",
+    "无法连接",
+    "域名解析",
+)
+
 
 class LlmError(Exception):
     def __init__(self, code: str, message: str) -> None:
@@ -54,7 +70,9 @@ def classify_http_error(status_code: int, payload: Any, *, context: str) -> LlmE
         return LlmError("invalid_model", "模型名不正确或当前 Key 不能使用该模型")
     if status_code == 404:
         return LlmError("invalid_base_url", "接口地址不正确或无法访问")
-    if status_code in {502, 503, 504} and not text.strip():
+    if status_code in {502, 503, 504} and (
+        not text.strip() or any(hint in text for hint in _CONNECT_FAILURE_HINTS)
+    ):
         return LlmError("invalid_base_url", "接口地址不正确或无法访问")
     if status_code >= 500:
         return LlmError("provider_error", "服务商暂时不可用，请稍后重试")

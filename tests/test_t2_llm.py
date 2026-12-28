@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from novel_assistant.llm_client import classify_http_error
 from tests.conftest import auth_header, login, register
 from tests.fake_llm_server import STATE, FakeLlmServer
 
@@ -145,7 +146,8 @@ def test_wrong_base_url_reports_address_problem(client):
         json={
             "provider": "custom",
             "api_key": STATE.valid_key,
-            "base_url": "http://novel-assistant-invalid-host.invalid",
+            # 本地关闭端口，稳定触发连接失败；不依赖 DNS 或系统代理的状态。
+            "base_url": "http://127.0.0.1:1",
             "model": "fake-chat",
         },
     )
@@ -297,3 +299,18 @@ def test_saved_key_not_written_into_project_files(client, fake_llm):
         except (UnicodeDecodeError, OSError):
             continue
         assert needle not in text, f"plaintext key found in {path}"
+
+
+def test_proxy_connect_failure_on_502_is_treated_as_address_problem():
+    error = classify_http_error(
+        502,
+        {"message": "upstream connect failed: 不知道这样的主机。 (os error 11001)"},
+        context="chat",
+    )
+    assert error.code == "invalid_base_url"
+    assert "地址" in error.message
+
+
+def test_plain_gateway_error_on_502_is_still_provider_error():
+    error = classify_http_error(502, {"message": "<html>502 Bad Gateway</html>"}, context="chat")
+    assert error.code == "provider_error"
