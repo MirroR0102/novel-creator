@@ -181,3 +181,26 @@ label.btn { display: inline-flex; align-items: center; }
     white-space: nowrap;
   }
 }
+
+/* 修改密码弹窗 */
+.modal-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(17, 17, 17, 0.38);
+}
+.modal-card {
+  width: min(380px, 100%);
+  background: #ffffff;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 20px;
+  box-shadow: 0 16px 40px rgba(17, 17, 17, 0.18);
+}
+.modal-card h3 {
+  margin: 0;
+  font-size: 18px;
+}

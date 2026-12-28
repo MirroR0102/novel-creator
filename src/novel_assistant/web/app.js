@@ -25,6 +25,9 @@ const $ = (html) => {
   return box.firstElementChild;
 };
 
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const ALLOWED_IMPORT_SUFFIXES = [".txt", ".md", ".markdown"];
+
 function authHeaders(extra = {}) {
   const headers = { ...extra };
   if (state.token) headers.Authorization = `Bearer ${state.token}`;
@@ -190,6 +193,7 @@ function renderSidebar(sidebar) {
     <div class="agent-tree" id="agent-tree"></div>
     <div class="sidebar-foot">
       <button class="side-link" id="open-settings">模型设置</button>
+      <button class="side-link" id="open-password">修改密码</button>
       <div class="muted" style="padding:0 12px 6px">${escapeHtml(state.user.username)}</div>
     </div>
   `;
@@ -277,6 +281,75 @@ function renderSidebar(sidebar) {
     state.sidebarOpen = false;
     state.filesOpen = false;
     await renderShell();
+  });
+  sidebar.querySelector("#open-password").addEventListener("click", openPasswordDialog);
+}
+
+
+function openPasswordDialog() {
+  document.querySelector("#password-dialog")?.remove();
+  const mask = $(
+    `<div class="modal-mask" id="password-dialog" role="dialog" aria-modal="true" aria-label="修改密码">
+      <div class="modal-card stack">
+        <h3>修改密码</h3>
+        <label>当前密码<input id="pw-current" type="password" autocomplete="current-password" /></label>
+        <label>新密码<input id="pw-new" type="password" autocomplete="new-password" placeholder="至少 6 位" /></label>
+        <label>确认新密码<input id="pw-confirm" type="password" autocomplete="new-password" /></label>
+        <div class="error" data-pw-error></div>
+        <div class="row">
+          <button class="btn" id="pw-save" type="button">保存</button>
+          <button class="btn secondary" id="pw-cancel" type="button">取消</button>
+        </div>
+      </div>
+    </div>`
+  );
+  document.body.appendChild(mask);
+  const close = () => mask.remove();
+  mask.addEventListener("click", (event) => {
+    if (event.target === mask) close();
+  });
+  mask.querySelector("#pw-cancel").addEventListener("click", close);
+  const errorNode = mask.querySelector("[data-pw-error]");
+  const showError = (message) => {
+    errorNode.textContent = message || "";
+  };
+  const saveButton = mask.querySelector("#pw-save");
+  saveButton.addEventListener("click", async () => {
+    const currentPassword = mask.querySelector("#pw-current").value;
+    const newPassword = mask.querySelector("#pw-new").value;
+    const confirmPassword = mask.querySelector("#pw-confirm").value;
+    showError("");
+    if (!currentPassword || !newPassword) {
+      showError("请填写当前密码和新密码");
+      return;
+    }
+    if (newPassword.length < 6) {
+      showError("新密码至少 6 位");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      showError("两次输入的新密码不一致");
+      return;
+    }
+    saveButton.disabled = true;
+    try {
+      const result = await api("/api/auth/change-password", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+      });
+      state.token = result.access_token;
+      localStorage.setItem("token", state.token);
+      mask.querySelector(".modal-card").innerHTML = `
+        <h3>修改密码</h3>
+        <p class="muted">密码已修改，其他设备上的登录已失效。</p>
+        <div class="row"><button class="btn" id="pw-done" type="button">知道了</button></div>
+      `;
+      mask.querySelector("#pw-done").addEventListener("click", close);
+    } catch (err) {
+      showError(err.message);
+      saveButton.disabled = false;
+    }
   });
 }
 
@@ -743,14 +816,25 @@ async function renderFiles(main) {
   body.innerHTML = `
     <article class="file-article md-body" id="file-article"></article>
     <div class="file-actions row">
-      <label class="btn secondary">上传导入<input id="import-file" type="file" hidden /></label>
-      <span class="muted">资料只读显示；可用上传导入更新文件。</span>
+      <label class="btn secondary">上传导入<input id="import-file" type="file" accept=".txt,.md,.markdown,text/plain,text/markdown" hidden /></label>
+      <span class="muted">资料只读显示；支持上传 txt / md 文本文件，单个不超过 10MB。</span>
     </div>
   `;
   fillMarkdown(body.querySelector("#file-article"), shared.files[state.filePath] || "");
   body.querySelector("#import-file").addEventListener("change", async (event) => {
     const file = event.target.files[0];
     if (!file) return;
+    event.target.value = "";
+    const match = file.name.match(/\.[^.]+$/);
+    const suffix = match ? match[0].toLowerCase() : "";
+    if (!ALLOWED_IMPORT_SUFFIXES.includes(suffix)) {
+      setError("只支持上传 txt、md 文本文件");
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setError("文件不能超过 10MB");
+      return;
+    }
     const form = new FormData();
     form.append("target", state.filePath === "改动记录.md" ? "大纲.md" : state.filePath);
     form.append("file", file);

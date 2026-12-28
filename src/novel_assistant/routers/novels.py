@@ -1,4 +1,5 @@
 import re
+from pathlib import Path
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -38,6 +39,36 @@ from novel_assistant.workspace import (
 )
 
 router = APIRouter(prefix="/api/novels", tags=["novels"])
+
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+ALLOWED_UPLOAD_SUFFIXES = {".txt", ".md", ".markdown"}
+UPLOAD_CHUNK_BYTES = 1024 * 1024
+
+
+def _upload_limit_label(limit: int) -> str:
+    if limit % (1024 * 1024) == 0:
+        return f"{limit // (1024 * 1024)}MB"
+    if limit % 1024 == 0:
+        return f"{limit // 1024}KB"
+    return f"{limit} 字节"
+
+
+async def _read_upload_limited(file: UploadFile, limit: int) -> bytes:
+    """分块读取上传内容，超过上限立即拒绝，避免把超大文件整个读进内存。"""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"文件不能超过 {_upload_limit_label(limit)}",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _owned_novel(novel_id: str, current_user: User, db: Session) -> Novel:
@@ -313,7 +344,14 @@ async def import_file(
     db: Session = Depends(get_db),
 ) -> NovelFilePublic:
     novel = _owned_novel(novel_id, current_user, db)
-    raw = await file.read()
+    filename = file.filename or ""
+    suffix = Path(filename).suffix.lower()
+    if suffix not in ALLOWED_UPLOAD_SUFFIXES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="只支持上传 txt、md 文本文件",
+        )
+    raw = await _read_upload_limited(file, MAX_UPLOAD_BYTES)
     content = decode_upload(raw)
     try:
         saved = write_shared_file(

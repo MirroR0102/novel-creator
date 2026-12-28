@@ -34,7 +34,7 @@
 ## 待确认
 
 
-- 云服务器厂商与域名尚未选择（因此尚未实际部署到公网）。
+- 已部署到阿里云轻量应用服务器（北京），线上地址 `https://39.105.54.92/`；未买域名，使用 Let's Encrypt IP 地址证书（约 6 天有效，服务器定时自动续期）。
 - Git：已是 git 仓库，远程为 `https://github.com/MirroR0102/novel-creator.git`。T6 部署文件已提交并推送，本地与 `origin/master` 同步。
 
 ## 非目标
@@ -64,10 +64,10 @@
 
 ## 当前状态
 
-- 阶段：T1–T5 已由测试智能体验收通过；T6 部署文件与说明已完成并通过 T6-01 到 T6-05 验收，但尚未实际部署到云服务器（T6-06 到 T6-10 未测）。2026-12-25 已加上删除小说与白底布局，并已推送到 GitHub。同日下午又在本地改了显示与资料页：对话和共享资料按 Markdown 渲染；电脑上共享资料为三栏只读（保留导入）；导出增加 md；主智能体调用子智能体时先写入中间回复；获取模型列表可用已保存 Key。随后按用户确认，手机窄屏的共享资料改为默认只显示正文，用顶部「文件」按钮从侧面打开竖排文件列表，不再把文件栏横排在内容上方。用户要求这部分结束后提交并推送；云服务器不改。
+- 阶段：T1–T5 已由测试智能体验收通过；T6 部署文件与说明已完成并通过 T6-01 到 T6-05 验收，已部署到阿里云轻量应用服务器 `https://39.105.54.92/`（无域名，2026-12-28 启用 IP 地址 HTTPS 证书；T6-06、T6-08 到 T6-10 待复测）。2026-12-25 已加上删除小说与白底布局，并已推送到 GitHub。同日下午又在本地改了显示与资料页：对话和共享资料按 Markdown 渲染；电脑上共享资料为三栏只读（保留导入）；导出增加 md；主智能体调用子智能体时先写入中间回复；获取模型列表可用已保存 Key。随后按用户确认，手机窄屏的共享资料改为默认只显示正文，用顶部「文件」按钮从侧面打开竖排文件列表，不再把文件栏横排在内容上方。用户要求这部分结束后提交并推送；云服务器不改。
 - 项目 Bot：项目-小说生成助手
 - 项目群：未建（用户说只建一个 Bot）
-- 下一步：用户提供云服务器（及可选域名）后，按 `deploy/部署说明.md` 实际部署、配置 HTTPS，并复测 T6-06 到 T6-10。Git 远程为 `https://github.com/MirroR0102/novel-creator.git`，当前无未提交改动；此后新增或改动的文档与代码需按用户要求提交推送。
+- 下一步：按用户确认的顺序做四部分优化（① HTTPS 已完成，② 上传与账号安全已完成（本地，未部署），③ 流式输出，④ 章节管理），每部分完成暂停给用户看并测试。线上地址 `https://39.105.54.92/`（IP 地址证书）。Git 远程为 `https://github.com/MirroR0102/novel-creator.git`；本轮文档与代码改动尚未提交，按用户要求暂不提交推送。
 
 ## 任务拆分
 
@@ -78,7 +78,7 @@
 | T3 | 小说智能体、共享资料与 graph | Cursor 智能体 | 已验收通过 | 新建小说自动建文件夹、改动记录、登记表与五个基础子智能体，每个智能体有自己的 graph 文件 |
 | T4 | 对话调度与自建子智能体 | Cursor 智能体 | 已验收通过 | 可与主智能体或指定子智能体对话；子智能体通过共享文件协作；可自建子智能体，提示词 AI 生成可改或自行输入 |
 | T5 | 网页界面与导入导出 | Cursor 智能体 | 已验收通过 | 手机与电脑浏览器可用、自适应；可上传文件，可导出 txt/Word |
-| T6 | 部署到云服务器 | Cursor 智能体 | 部署文件已通过，待实际部署 | 他人可通过网址访问并完成上述流程 |
+| T6 | 部署到云服务器 | Cursor 智能体 | 已部署，IP 地址 HTTPS 已启用；T6-06、T6-08 到 T6-10 待复测 | 他人可通过网址访问并完成上述流程 |
 
 ## 协作约定
 
@@ -112,7 +112,7 @@
 
 ## 风险与依赖
 
-- 云服务器厂商与域名未选，公网部署与 HTTPS 尚未验证；账号方案已定为注册登录、用户数据隔离。
+- 已部署到阿里云轻量应用服务器 `https://39.105.54.92/`（IP 地址 HTTPS，无域名）；IP 证书约 6 天有效，依赖服务器 `certbot-renew.timer` 自动续期（目前无续期失败告警）；T6-06、T6-08 到 T6-10 尚未复测；账号方案已定为注册登录、用户数据隔离。
 - 真实服务商 API Key 的成功连通和生成效果尚未测；实体手机添加到主屏幕尚未测。
 
 ## 2026-12-25 后台生成与子智能体对话记录
@@ -141,3 +141,38 @@
 - 前端静态资源没有改动，service worker 缓存名仍为 novel-assistant-v8。
 - 新增 `tests/test_startup_interrupt.py`：模拟 running 状态文件，重新创建应用后变为 interrupted，历史消息仍在；done、error 不变；中断后可以重新发送并完成。全套 pytest 77 项通过。
 - 本次已按用户要求提交并推送，云服务器尚未更新。
+
+## 2026-12-28 线上地址确认与文档修正
+
+- 用户确认项目已部署到阿里云。线上地址：`http://39.105.54.92/`（阿里云轻量应用服务器，北京区域；HTTP + IP 访问，未配置域名与 HTTPS）。健康检查 `http://39.105.54.92/health` 返回 `{"status":"ok"}`；线上 `app.js`、`app.css` 与 `sw.js`（CACHE=novel-assistant-v8）与本地一致。
+- 此前 T6 的 agent.md/readme.md/test.md 写着「尚未实际部署」，与事实不符。本次已将 README、AGENT、deploy/部署说明.md 与 T6 文档统一为「已部署（HTTP + IP），域名/HTTPS 未配，T6-06 到 T6-10 待复测」。
+- 同日修复 `classify_http_error`：502/503/504 响应含连接失败特征（如 `connect failed`、`getaddrinfo`、「不知道这样的主机」）时改为 `invalid_base_url`；`test_wrong_base_url_reports_address_problem` 改用 `http://127.0.0.1:1` 并新增两条分类回归测试，全套 pytest 79 项通过。该代码与测试修复已提交推送（`fc3da09`）；文档过时状态修正此前已提交推送（`0b0cc49`）；本次补线上地址的文档改动按用户要求尚未提交推送。
+- 线上为 IP 访问；2026-12-28 起已用 Let's Encrypt IP 证书启用 HTTPS（见下节），PWA 安装与传输加密限制已解除；域名与 ICP 备案仍未配置。
+
+## 2026-12-28 四个优化部分（按序逐项做）
+
+用户确认顺序：① HTTPS/域名 ② 上传与账号安全 ③ 流式输出 ④ 章节管理；每完成一部分暂停给用户看并测试。另就界面样式给出「纸墨风格」改造建议（单独一轮做），尚未实施。
+
+### 第一部分：HTTPS（IP 地址证书）— 已完成
+
+- 用户不买域名；改为 Let's Encrypt IP 地址证书。前置：本机生成部署密钥 `~/.ssh/novel_assistant_deploy`，公钥已加入服务器 `admin` 用户的 `authorized_keys`（可随时移除）；阿里云防火墙已放行 80/443/22。
+- 服务器：Ubuntu 24.04，Nginx 1.24，应用 `/opt/novel-assistant`，systemd `novel-assistant` 正常；数据 `/var/lib/novel-assistant`，环境变量 `/etc/novel-assistant.env`。
+- 安装：`python3 -m venv /opt/certbot/venv` + pip 安装 certbot（5.12.1）；原 Nginx 配置备份到 `/var/backups/novel-assistant/nginx-novel-assistant.orig.conf`。
+- 签发：`/var/www/letsencrypt` 为 ACME webroot（80 端口 `/.well-known/acme-challenge/` 不跳转）；`certbot certonly --webroot -w /var/www/letsencrypt --ip-address 39.105.54.92 --preferred-profile shortlived --cert-name 39.105.54.92 --register-unsafely-without-email`（先 `--staging` 成功再正式）。证书在 `/etc/letsencrypt/live/39.105.54.92/`（ECDSA P-384），SAN `IP Address:39.105.54.92`，issuer Let's Encrypt YE2（链 ISRG Root YE），160 小时（约 6 天）。续期配置记录了 `preferred_profile=shortlived` 和正式 ACME 目录。
+- Nginx：80 除验证目录外全部 301 到 `https://$host$request_uri`；443 `ssl http2 default_server` 反代 `127.0.0.1:8000`。示例见 `deploy/nginx-ip.conf.example`。
+- 自动续期：`/etc/systemd/system/certbot-renew.service` + `certbot-renew.timer`，每天 03:17、15:17（RandomizedDelaySec=1800，Persistent=true）执行 `certbot renew --quiet --non-interactive --deploy-hook "systemctl reload nginx"`。实测 `certbot renew --dry-run` 成功；强制续期后 Nginx 已加载新证书（序列号一致）；正常 `renew` 返回 `Certificate not yet due for renewal`，不会每次重复签发。
+- 验证：http→301 https；`https://39.105.54.92/` 200（首页 562B）、`/health` 返回 `{"status":"ok"}`、app.js/app.css/sw.js/manifest 均 200；Windows Schannel、服务器本机、境外 VPN 出口 curl 校验均 `verify=0`；TLSv1.3。
+- 遗留/风险：IP 证书约 6 天有效，若续期失败无主动告警可能静默过期（建议后续加到期监控）；换服务器 IP 需重签；以后改用域名仍需买域名 + ICP 备案。
+- 文档已更新（未提交）：`README.md`、`AGENT.md`、`deploy/部署说明.md`（新增 5.2 节）、`deploy/nginx-ip.conf.example`（新增）、`T6-部署到云服务器/readme.md` 与 `test.md`（T6-07 记通过；T6-06、T6-08 到 T6-10 仍待测）。
+
+### 第二部分：上传与账号安全 — 已完成（本地，未提交未部署）
+
+- 上传限制：`/{novel_id}/import` 只接受 `.txt` / `.md` / `.markdown`（否则 400「只支持上传 txt、md 文本文件」）；分块读取，超过 `MAX_UPLOAD_BYTES`（10MB）立即返回 413「文件不能超过 10MB」，不再整个读入内存。前端上传控件加 `accept`，提交前校验类型和大小并提示。
+- 修改密码：新增 `POST /api/auth/change-password`（需登录，校验当前密码；新密码 6–72 位且不能与当前密码相同），成功后返回新令牌。JWT 增加 `pv` 声明（当前密码哈希的 SHA-256 前 16 位），`get_current_user` 校验 `pv` 与用户当前密码匹配——改密码后此前签发的所有旧令牌立即失效（部署后老用户需重新登录一次）。前端左下角新增「修改密码」弹窗。
+- 登录限流：新增 `rate_limit.py` 的 `LoginRateLimiter`（进程内内存、线程安全），按「客户端 IP|用户名」统计，15 分钟内失败 5 次后返回 429「登录失败次数过多，请稍后再试」并带 `Retry-After`；成功登录清零。IP 优先取 `X-Real-IP` / `X-Forwarded-For` 首个地址，回退 `request.client.host`（适配 Nginx 反代）。服务重启后计数清零。
+- SQLite：`make_engine` 连接时设置 `PRAGMA journal_mode=WAL`、`busy_timeout=15000`、`synchronous=NORMAL`，连接超时 15 秒，降低并发写入时 `database is locked` 风险。
+- 修复测试顺序依赖：`tests/test_t6_deploy.py::test_production_refuses_to_start_without_secrets` 先在开发环境导入 main 模块再切生产环境，单独运行该文件也通过。
+- 前端：`sw.js` 缓存名 v8 → v9；`app.css` 增加修改密码弹窗样式。
+- 测试：新增 `tests/test_part2_security.py`（修改密码、旧令牌失效、登录限流、上传类型/大小、WAL 等）；更新 `tests/test_chat_display.py` 的缓存版本断言。全套 pytest 92 passed，`node --check` 通过。
+- 未做：找回密码（无邮件/短信服务）；限流为单进程内存计数，多进程/重启不共享。
+- 文档更新（未提交）：`README.md`、`AGENT.md`。本部分尚未部署到线上。

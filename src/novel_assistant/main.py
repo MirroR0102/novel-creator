@@ -9,6 +9,7 @@ from novel_assistant.conversations import interrupt_unfinished_runs
 from novel_assistant.crypto import derive_fernet, load_or_create_encryption_key
 from novel_assistant.database import Base, make_engine, make_session_factory, session_dependency
 from novel_assistant.routers import auth, health, llm, novels
+from novel_assistant.rate_limit import LoginRateLimiter
 from novel_assistant.storage import ensure_data_layout, load_or_create_jwt_secret
 from novel_assistant import models as _models  # noqa: F401  确保建表时注册全部模型
 
@@ -36,6 +37,7 @@ def create_app() -> FastAPI:
     app.state.fernet = derive_fernet(settings.encryption_key)
     app.state.get_db = session_dependency(session_factory)
     app.state.session_factory = session_factory
+    app.state.login_limiter = LoginRateLimiter()
 
     app.include_router(health.router)
     app.include_router(auth.router)

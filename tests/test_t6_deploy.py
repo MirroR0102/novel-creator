@@ -57,14 +57,19 @@ def test_secrets_are_not_hardcoded_in_source():
 
 
 def test_production_refuses_to_start_without_secrets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # 先在开发环境导入模块，避免模块级 app = create_app() 在 import 时就因生产环境缺密钥失败；
+    # 这样单独运行本文件时也能稳定测到 create_app() 的拒绝启动逻辑。
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "import-data"))
+    from novel_assistant import main as main_module
+
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
     monkeypatch.delenv("JWT_SECRET", raising=False)
     monkeypatch.delenv("ENCRYPTION_KEY", raising=False)
-    from novel_assistant.main import create_app
 
     with pytest.raises(RuntimeError, match="JWT_SECRET|ENCRYPTION_KEY"):
-        create_app()
+        main_module.create_app()
 
 
 def test_data_dir_can_live_outside_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
