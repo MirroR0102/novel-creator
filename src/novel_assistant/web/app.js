@@ -157,6 +157,20 @@ function closeGearMenu() {
   }
 }
 
+function hasModelKey() {
+  return Boolean(state.settings && state.settings.api_key_masked);
+}
+
+async function openSettingsView() {
+  if (!(await confirmDiscardChapterEdit())) return;
+  closeGearMenu();
+  resetChapterEdit();
+  state.view = "settings";
+  state.sidebarOpen = false;
+  state.filesOpen = false;
+  await renderShell();
+}
+
 async function boot() {
   document.addEventListener("click", (event) => {
     const menu = document.querySelector("#gear-menu");
@@ -448,15 +462,7 @@ function renderSidebar(sidebar) {
     renderAuth();
   });
   sidebar.querySelector("#create-novel").addEventListener("click", createNovel);
-  sidebar.querySelector("#open-settings").addEventListener("click", async () => {
-    if (!(await confirmDiscardChapterEdit())) return;
-    closeGearMenu();
-    resetChapterEdit();
-    state.view = "settings";
-    state.sidebarOpen = false;
-    state.filesOpen = false;
-    await renderShell();
-  });
+  sidebar.querySelector("#open-settings").addEventListener("click", openSettingsView);
   sidebar.querySelector("#open-theme").addEventListener("click", () => {
     closeGearMenu();
     openThemeDialog();
@@ -636,7 +642,8 @@ async function renderMain(main) {
       <div class="row" id="head-actions"></div>
     </div>
     <div class="chat-body" id="chat-body"></div>
-    <div class="composer-wrap ${state.view === "chat" ? "" : "hidden"}" id="composer-wrap">
+    <div class="composer-wrap ${state.view === "chat" && state.novel ? "" : "hidden"}" id="composer-wrap">
+      ${modelTipHtml()}
       <div class="composer">
         <textarea id="chat-input" placeholder="输入你想说的话"></textarea>
         <div class="composer-foot">
@@ -665,17 +672,175 @@ async function renderMain(main) {
       await renderShell();
     });
   }
+  const goSettings = main.querySelector("#go-settings");
+  if (goSettings) goSettings.addEventListener("click", openSettingsView);
+  if (state.view === "settings") {
+    const actions = main.querySelector("#head-actions");
+    actions.innerHTML = `<button class="btn secondary small" id="settings-back" type="button">← 返回</button>`;
+    actions.querySelector("#settings-back").addEventListener("click", async () => {
+      state.view = "chat";
+      await renderShell();
+    });
+  }
   if (state.view === "settings") await renderSettings(main.querySelector("#chat-body"));
-  else if (!state.novel) main.querySelector("#chat-body").innerHTML = `<div class="empty">先在左侧新建或选择一本小说。</div>`;
+  else if (!state.novel) renderWelcome(main.querySelector("#chat-body"));
   else if (state.view === "files") await renderFiles(main);
   else if (state.view === "chapters") await renderChapters(main);
   else if (state.view === "custom") renderCustom(main.querySelector("#chat-body"));
   else await renderChat(main.querySelector("#chat-body"));
 }
 
+function modelTipHtml() {
+  if (hasModelKey()) return "";
+  return `<div class="model-tip" id="model-tip">
+    <span>还没有配置大模型，暂时无法发送消息。</span>
+    <button class="btn small" id="go-settings" type="button">去配置</button>
+  </div>`;
+}
+
+function renderWelcome(body) {
+  const hasKey = hasModelKey();
+  body.innerHTML = `
+    <div class="welcome">
+      <h2>欢迎使用小说生成助手</h2>
+      <p class="welcome-sub">三步开始你的第一本小说。</p>
+      <ol class="welcome-steps">
+        <li class="welcome-step ${hasKey ? "done" : ""}">
+          <span class="welcome-step-no">${hasKey ? "✓" : "1"}</span>
+          <div class="welcome-step-body">
+            <div class="welcome-step-title">配置大模型 ${hasKey ? '<span class="welcome-step-ok">已配置</span>' : ""}</div>
+            <div class="welcome-step-desc">填写你的 API Key 并选一个模型，之后的写作都由它完成。</div>
+            ${hasKey ? "" : '<div class="welcome-step-action"><button class="btn" id="welcome-settings" type="button">去配置</button></div>'}
+          </div>
+        </li>
+        <li class="welcome-step">
+          <span class="welcome-step-no">2</span>
+          <div class="welcome-step-body">
+            <div class="welcome-step-title">新建小说</div>
+            <div class="welcome-step-desc">起一个书名，系统会自动初始化共享资料和基础子智能体。</div>
+            <div class="welcome-create">
+              <input id="welcome-title" placeholder="例如：雾港来信" maxlength="80" />
+              <button class="btn" id="welcome-create" type="button">创建小说</button>
+            </div>
+          </div>
+        </li>
+        <li class="welcome-step">
+          <span class="welcome-step-no">3</span>
+          <div class="welcome-step-body">
+            <div class="welcome-step-title">和主智能体说第一句话</div>
+            <div class="welcome-step-desc">告诉它你想写什么，它会安排子智能体写大纲、设定和章节。</div>
+          </div>
+        </li>
+      </ol>
+    </div>
+  `;
+  const go = body.querySelector("#welcome-settings");
+  if (go) go.addEventListener("click", openSettingsView);
+  const input = body.querySelector("#welcome-title");
+  const create = body.querySelector("#welcome-create");
+  const submit = async () => {
+    const title = input.value.trim();
+    if (!title) {
+      setError("请先填写小说标题");
+      input.focus();
+      return;
+    }
+    create.disabled = true;
+    try {
+      const novel = await api("/api/novels", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ title }),
+      });
+      state.novels = await api("/api/novels", { headers: authHeaders() });
+      setError("");
+      await selectNovel(novel.id, "main");
+    } catch (err) {
+      create.disabled = false;
+      setError(err.message);
+    }
+  };
+  create.addEventListener("click", submit);
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") submit();
+  });
+}
+
+const AGENT_INTROS = {
+  main: {
+    greeting: "我是这本书的主智能体，负责统筹整本小说的创作。你可以直接告诉我你想写什么，我会拆解任务并安排合适的子智能体去做。",
+    tasks: [
+      "调度大纲、世界观、人物设定、分章节写作、审稿等子智能体",
+      "安排分章节写作，按大纲逐章推进正文",
+      "读写共享资料（大纲、世界观、人物设定、改动记录）和章节文件",
+    ],
+  },
+  outline: {
+    greeting: "我是大纲子智能体，负责全书的骨架。",
+    tasks: [
+      "编写全书大纲、主线冲突和分章安排",
+      "根据已有世界观和人物设定调整章节结构，并写回大纲文件",
+    ],
+  },
+  world: {
+    greeting: "我是世界观子智能体，负责故事发生的世界。",
+    tasks: [
+      "设计时代背景、地理、势力和规则",
+      "补充重要场所与设定细节，并写回世界观文件",
+    ],
+  },
+  characters: {
+    greeting: "我是人物设定子智能体，负责故事里的人。",
+    tasks: [
+      "设计主要人物的身份、性格、关系和动机",
+      "梳理人物成长线，并写回人物设定文件",
+    ],
+  },
+  chapters: {
+    greeting: "我是分章节写作子智能体，负责把大纲写成正文。",
+    tasks: [
+      "按大纲撰写下一章或指定章节的正文",
+      "按要求修改已有章节，并写回对应章节文件",
+    ],
+  },
+  review: {
+    greeting: "我是审稿子智能体，负责检查书稿里的问题。",
+    tasks: [
+      "检查前后矛盾、人物不一致和文字问题",
+      "指出问题的位置和原因，需要时直接修正并记录改动",
+    ],
+  },
+};
+
+function currentAgentMeta() {
+  const registry = (state.novel && state.registries[state.novel.id]) || {};
+  if (state.agentId === "main") return registry.main || { name: "小说主智能体", role: "统筹本书创作" };
+  return (registry.agents || []).find((item) => item.id === state.agentId) || { name: "智能体", role: "" };
+}
+
+function agentIntroHtml() {
+  const meta = currentAgentMeta();
+  const preset = AGENT_INTROS[state.agentId] || {};
+  const name = meta.name || "智能体";
+  const role = meta.role || "";
+  const greeting = preset.greeting || `我是${name}${role ? `，${role}` : ""}。`;
+  const tasks = preset.tasks || [];
+  return `
+    <div class="agent-intro" id="agent-intro">
+      <div class="agent-intro-head">
+        <span class="agent-intro-name">${escapeHtml(name)}</span>
+        ${role ? `<span class="agent-intro-role">${escapeHtml(role)}</span>` : ""}
+      </div>
+      <p class="agent-intro-text">${escapeHtml(greeting)}</p>
+      ${tasks.length ? `<ul class="agent-intro-tasks">${tasks.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>` : ""}
+      <p class="agent-intro-foot">直接在下方的输入框里说出你的需求，就可以开始了。</p>
+    </div>
+  `;
+}
+
 function titleParts() {
   if (state.view === "settings") return { crumb: "", title: "模型设置" };
-  if (!state.novel) return { crumb: "", title: "选择一个智能体" };
+  if (!state.novel) return { crumb: "", title: "开始使用" };
   const novelTitle = state.novel.title;
   if (state.view === "chapters") return { crumb: novelTitle, title: "章节" };
   if (state.view === "files") return { crumb: novelTitle, title: "共享资料" };
@@ -761,7 +926,7 @@ function paintChatLog(body, history) {
   const log = body.querySelector("#chat-log");
   const showOptimistic = pending && !historyHasUserMessage(messages, pending);
   if (!messages.length && !showOptimistic) {
-    log.innerHTML = `<div class="empty">开始和这个智能体对话吧。</div>`;
+    log.innerHTML = agentIntroHtml();
   }
   messages.forEach((item) => appendChatBubble(log, item));
   if (showOptimistic) {
@@ -1122,7 +1287,7 @@ function showPendingLocally(message) {
   const body = document.querySelector("#chat-body");
   if (!body) return;
   const log = body.querySelector("#chat-log") || body;
-  const empty = log.querySelector(".empty");
+  const empty = log.querySelector(".agent-intro, .empty");
   if (empty) empty.remove();
   if (!body.querySelector("#chat-log")) {
     body.innerHTML = `<div class="chat-log" id="chat-log"></div>`;
@@ -1141,6 +1306,10 @@ async function sendChat() {
   const input = document.querySelector("#chat-input");
   const message = input.value.trim();
   if (!message || !state.novel) return;
+  if (!hasModelKey()) {
+    setError("还没有配置大模型，请先点击上方「去配置」填写 API Key。");
+    return;
+  }
   const key = currentChatKey();
   if (state.pendingChats[key]) return;
   const novelId = state.novel.id;
