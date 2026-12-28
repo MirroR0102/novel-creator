@@ -11,6 +11,7 @@ from novel_assistant.database import Base, make_engine, make_session_factory, se
 from novel_assistant.routers import auth, health, llm, novels
 from novel_assistant.rate_limit import LoginRateLimiter
 from novel_assistant.storage import ensure_data_layout, load_or_create_jwt_secret
+from novel_assistant.stream_bus import StreamBroker
 from novel_assistant import models as _models  # noqa: F401  确保建表时注册全部模型
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -38,6 +39,7 @@ def create_app() -> FastAPI:
     app.state.get_db = session_dependency(session_factory)
     app.state.session_factory = session_factory
     app.state.login_limiter = LoginRateLimiter()
+    app.state.stream_broker = StreamBroker()
 
     app.include_router(health.router)
     app.include_router(auth.router)

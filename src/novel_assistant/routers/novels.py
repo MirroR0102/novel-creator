@@ -1,10 +1,13 @@
+import asyncio
+import json
 import re
+import time
 from pathlib import Path
 from urllib.parse import quote
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -14,6 +17,7 @@ from novel_assistant.export_files import build_docx, build_md, build_txt, decode
 from novel_assistant.llm_client import LlmError
 from novel_assistant.models import Novel, User
 from novel_assistant.orchestrator import ChatBusyError, generate_agent_prompt, prepare_chat_turn, start_chat_turn_in_background
+from novel_assistant.stream_bus import stream_key
 from novel_assistant.schemas import (
     ChatHistoryPublic,
     ChatRequest,
@@ -300,6 +304,9 @@ def chat(
         _raise_llm(exc)
     except WorkspaceError as exc:
         _raise_workspace(exc)
+    broker = request.app.state.stream_broker
+    key = stream_key(folder, agent_id)
+    broker.open(key, turn_id)
     start_chat_turn_in_background(
         session_factory=request.app.state.session_factory,
         folder=folder,
@@ -308,8 +315,67 @@ def chat(
         turn_id=turn_id,
         fernet=request.app.state.fernet,
         user_id=current_user.id,
+        on_event=lambda event: broker.publish(key, event),
     )
     return ChatResponse(agent_id=agent_id, reply="", invoked_agents=[], turn_id=turn_id, accepted=True, status="running")
+
+
+SSE_PING_SECONDS = 15.0
+SSE_MAX_SECONDS = 30 * 60
+
+
+@router.get("/{novel_id}/chat/{agent_id}/stream")
+async def chat_stream(
+    novel_id: str,
+    agent_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    """实时推送这个对话正在生成的内容（SSE）。
+
+    事件格式：`data: {"type": ...}`。类型有 snapshot / progress / delta / subagent / done / error；
+    没有正在生成的轮次时立刻返回一条 idle，页面回退到读取对话记录。
+    """
+    novel = _owned_novel(novel_id, current_user, db)
+    folder = _folder(request, current_user, novel)
+    broker = request.app.state.stream_broker
+    key = stream_key(folder, agent_id)
+
+    def sse(payload: dict) -> str:
+        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    async def event_stream():
+        snapshot, queue = broker.subscribe(key)
+        if snapshot is None or queue is None:
+            yield sse({"type": "idle"})
+            return
+        yield sse(snapshot)
+        deadline = time.monotonic() + SSE_MAX_SECONDS
+        try:
+            while True:
+                if time.monotonic() > deadline:
+                    yield sse({"type": "error", "message": "生成等待时间过长，请刷新页面查看结果。"})
+                    return
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=SSE_PING_SECONDS)
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+                    continue
+                yield sse(event)
+                if event.get("type") in {"done", "error"}:
+                    return
+        finally:
+            broker.unsubscribe(key, queue)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get("/{novel_id}/chat/{agent_id}", response_model=ChatHistoryPublic)

@@ -40,5 +40,8 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 600s;
+        # 对话流式输出（SSE，/api/novels/.../stream）：后端响应带 X-Accel-Buffering: no，
+        # Nginx 会自动不缓冲该响应，这里不需要额外配置；请保持 proxy_http_version 1.1，
+        # 不要对 text/event-stream 启用 gzip 或 proxy_buffering。
     }
 }

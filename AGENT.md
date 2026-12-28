@@ -67,7 +67,7 @@
 - 阶段：T1–T5 已由测试智能体验收通过；T6 部署文件与说明已完成并通过 T6-01 到 T6-05 验收，已部署到阿里云轻量应用服务器 `https://39.105.54.92/`（无域名，2026-12-28 启用 IP 地址 HTTPS 证书；T6-06、T6-08 到 T6-10 待复测）。2026-12-25 已加上删除小说与白底布局，并已推送到 GitHub。同日下午又在本地改了显示与资料页：对话和共享资料按 Markdown 渲染；电脑上共享资料为三栏只读（保留导入）；导出增加 md；主智能体调用子智能体时先写入中间回复；获取模型列表可用已保存 Key。随后按用户确认，手机窄屏的共享资料改为默认只显示正文，用顶部「文件」按钮从侧面打开竖排文件列表，不再把文件栏横排在内容上方。用户要求这部分结束后提交并推送；云服务器不改。
 - 项目 Bot：项目-小说生成助手
 - 项目群：未建（用户说只建一个 Bot）
-- 下一步：按用户确认的顺序做四部分优化（① HTTPS 已完成，② 上传与账号安全已完成（本地，未部署），③ 流式输出，④ 章节管理），每部分完成暂停给用户看并测试。线上地址 `https://39.105.54.92/`（IP 地址证书）。Git 远程为 `https://github.com/MirroR0102/novel-creator.git`；本轮文档与代码改动尚未提交，按用户要求暂不提交推送。
+- 下一步：按用户确认的顺序做四部分优化（① HTTPS 已完成并部署，② 上传与账号安全已完成并部署，③ 流式输出已完成（本地，待部署），④ 章节管理），每部分完成暂停给用户看并测试。线上地址 `https://39.105.54.92/`（IP 地址证书）。Git 远程为 `https://github.com/MirroR0102/novel-creator.git`；第三部分改动尚未提交，按用户要求暂不提交推送。
 
 ## 任务拆分
 
@@ -176,3 +176,13 @@
 - 测试：新增 `tests/test_part2_security.py`（修改密码、旧令牌失效、登录限流、上传类型/大小、WAL 等）；更新 `tests/test_chat_display.py` 的缓存版本断言。全套 pytest 92 passed，`node --check` 通过。
 - 未做：找回密码（无邮件/短信服务）；限流为单进程内存计数，多进程/重启不共享。
 - 文档更新（未提交）：`README.md`、`AGENT.md`。本部分尚未部署到线上。
+
+### 第三部分：流式输出 — 已完成（本地，未提交未部署）
+
+- 模型调用：`llm_client.chat_complete_stream()` 用 `stream: true` 逐段解析 SSE（`choices[0].delta.content`）；服务商忽略 stream 返回普通 JSON 时整段产出一次；400 且提示不支持 stream 时退回普通调用。`complete_for_user(..., on_delta=...)` 传入回调即走流式，不传时行为不变（既有测试的 monkeypatch 仍生效）。
+- 事件广播：新增 `stream_bus.py` 的 `StreamBroker`（进程内、线程安全）。`POST /chat` 接收后先 `open(key, turn_id)` 再启动后台线程；生成线程通过 `on_event` 发布 progress / delta / subagent / done / error；订阅者先收到带当前进度与已生成文本的 `snapshot`，通道在 done/error 时删除。
+- 子智能体流式：直接和子智能体对话时，模型输出是 JSON；新增 `stream_parse.JsonReplyStreamExtractor` 增量提取 `reply` 字段文本再推送，页面不会看到 JSON 语法；非 JSON 输出退化为显示原文；委托调用（主智能体调用子智能体）仍用非流式。
+- 接口：新增 `GET /api/novels/{novel_id}/chat/{agent_id}/stream`（SSE，需登录且校验小说归属）。事件 `data: {...}`；没有运行中的轮次时立即返回 `{"type":"idle"}`；15 秒无事件发 `: ping`；最长 30 分钟；响应头带 `X-Accel-Buffering: no`，Nginx 不会缓冲。
+- 前端：`app.js` 用 `fetch` + `ReadableStream` 读取 SSE（携带 Authorization 头，不走 EventSource），收到 delta 直接更新流式气泡（Markdown 渲染 + 光标），收到 subagent 立即插入中间回复气泡，done/error 后重新拉取对话记录重绘；连接失败、非 SSE 响应或 idle 时自动回退到原有 1.5 秒轮询（轮询只在没有活动流时运行）。`sw.js` 缓存 v9 → v10，`app.css` 增加 `.bubble.streaming` 光标样式。
+- 测试：新增 `tests/test_part3_stream.py`（流式分段、忽略 stream 回退、错误分类、reply 增量提取含转义/代理对/代码块/纯文本退化、broker 快照与清理、SSE 端到端含进度/子智能体/逐字/错误事件、idle、鉴权与归属、前端冒烟）；`tests/fake_llm_server.py` 支持 SSE 流式（可配分段大小与延时、可模拟忽略 stream）。全套 pytest 105 passed；真实 uvicorn 冒烟：delta 按间隔陆续到达，快照/进度/子智能体/done 事件齐全，历史最终一致。
+- 未做/说明：事件广播在进程内内存中，多 worker 或重启会丢（现有单进程 uvicorn 无影响）；页面刷新后重新订阅拿到快照继续显示；委托中的子智能体页面仍靠轮询；Nginx 线上配置无需改动（响应头已控制不缓冲）。

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any
+import json
+from typing import Any, Iterator
 
 import httpx
 from sqlalchemy.orm import Session
@@ -153,6 +154,108 @@ def chat_complete(base_url: str, api_key: str, model: str, messages: list[dict[s
         raise LlmError("provider_error", "服务商返回了无法识别的回复") from exc
 
 
+def _stream_delta(payload: Any) -> str:
+    """从一条流式响应的 JSON 里取出文本增量；取不到返回空字符串。"""
+    if not isinstance(payload, dict):
+        return ""
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return ""
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        return ""
+    delta = choice.get("delta")
+    if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+        return delta["content"]
+    message = choice.get("message")
+    if isinstance(message, dict) and isinstance(message.get("content"), str):
+        return message["content"]
+    text = choice.get("text")
+    return text if isinstance(text, str) else ""
+
+
+def _decode_stream_error(status_code: int, raw: str) -> LlmError:
+    try:
+        payload: Any = json.loads(raw)
+    except ValueError:
+        payload = {"message": raw}
+    return classify_http_error(status_code, payload, context="chat")
+
+
+def chat_complete_stream(
+    base_url: str, api_key: str, model: str, messages: list[dict[str, str]], **kwargs: Any
+) -> Iterator[str]:
+    """流式调用模型，逐段产出文本增量。
+
+    服务商不支持流式（忽略 stream 直接返回 JSON）时整段产出一次；
+    流式接口返回 400 且提示不支持 stream 时退回普通一次性调用。
+    """
+    body: dict[str, Any] = {"model": model, "messages": messages, "stream": True}
+    body.update(kwargs)
+    urls = _candidate_urls(base_url, "chat/completions")
+    last_connect_error: Exception | None = None
+    try:
+        with httpx.Client(timeout=TIMEOUT, follow_redirects=True) as client:
+            for url in urls:
+                try:
+                    with client.stream("POST", url, headers=_headers(api_key), json=body) as response:
+                        if response.status_code == 404 and url != urls[-1]:
+                            response.read()
+                            continue
+                        if response.status_code >= 400:
+                            raw = response.read().decode("utf-8", errors="replace")
+                            error = _decode_stream_error(response.status_code, raw)
+                            if response.status_code == 400 and "stream" in raw.lower():
+                                yield chat_complete(base_url, api_key, model, messages, **kwargs)
+                                return
+                            raise error
+                        content_type = (response.headers.get("content-type") or "").lower()
+                        if "text/event-stream" not in content_type:
+                            # 服务商忽略了 stream，按普通 JSON 响应解析整段内容。
+                            raw = response.read().decode("utf-8", errors="replace")
+                            try:
+                                payload: Any = json.loads(raw)
+                            except ValueError as exc:
+                                raise LlmError("provider_error", "服务商返回了无法识别的回复") from exc
+                            if isinstance(payload, dict) and payload.get("error") and not payload.get("choices"):
+                                raise classify_http_error(400, payload, context="chat")
+                            try:
+                                content = str(payload["choices"][0]["message"]["content"])
+                            except (KeyError, IndexError, TypeError) as exc:
+                                raise LlmError("provider_error", "服务商返回了无法识别的回复") from exc
+                            yield content
+                            return
+                        for line in response.iter_lines():
+                            line = line.strip()
+                            if not line.startswith("data:"):
+                                continue
+                            data = line[5:].strip()
+                            if not data or data == "[DONE]":
+                                if data == "[DONE]":
+                                    break
+                                continue
+                            try:
+                                payload = json.loads(data)
+                            except ValueError:
+                                continue
+                            if isinstance(payload, dict) and payload.get("error") and not payload.get("choices"):
+                                raise classify_http_error(500, payload, context="chat")
+                            piece = _stream_delta(payload)
+                            if piece:
+                                yield piece
+                        return
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.UnsupportedProtocol, httpx.InvalidURL) as exc:
+                    last_connect_error = exc
+                    continue
+    except LlmError:
+        raise
+    except httpx.TimeoutException as exc:
+        raise LlmError("invalid_base_url", "接口地址连接超时，请检查地址是否正确") from exc
+    except httpx.HTTPError as exc:
+        raise LlmError("invalid_base_url", "接口地址不正确或无法访问") from exc
+    raise LlmError("invalid_base_url", "接口地址不正确或无法访问") from last_connect_error
+
+
 def resolve_runtime_config(
     *,
     provider: str | None,
@@ -200,7 +303,23 @@ def ensure_llm_ready(db: Session, fernet, user_id: str) -> LlmSettings:
     return saved
 
 
-def complete_for_user(db: Session, fernet, user_id: str, messages: list[dict[str, str]], **kwargs: Any) -> str:
+def complete_for_user(
+    db: Session,
+    fernet,
+    user_id: str,
+    messages: list[dict[str, str]],
+    *,
+    on_delta=None,
+    **kwargs: Any,
+) -> str:
+    """调用用户保存的模型。传入 on_delta 时改为流式调用，每收到一段增量就回调一次。"""
     saved = ensure_llm_ready(db, fernet, user_id)
     api_key = decrypt_text(fernet, saved.api_key_encrypted)
-    return chat_complete(saved.base_url, api_key, saved.model, messages, **kwargs)
+    if on_delta is None:
+        return chat_complete(saved.base_url, api_key, saved.model, messages, **kwargs)
+    parts: list[str] = []
+    for piece in chat_complete_stream(saved.base_url, api_key, saved.model, messages, **kwargs):
+        if piece:
+            parts.append(piece)
+            on_delta(piece)
+    return "".join(parts)

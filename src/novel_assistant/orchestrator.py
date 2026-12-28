@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from novel_assistant.conversations import append_history, begin_turn, save_status
 from novel_assistant.graph_files import render_graph_file
 from novel_assistant.llm_client import LlmError, complete_for_user, ensure_llm_ready
+from novel_assistant.stream_parse import JsonReplyStreamExtractor
 from novel_assistant.workspace import WorkspaceError, ensure_novel_alive, load_registry, read_for_agent, write_shared_file
 
 logger = logging.getLogger(__name__)
@@ -102,6 +103,7 @@ def run_sub_agent(
     fernet,
     user_id: str,
     on_progress=None,
+    on_delta=None,
 ) -> dict[str, Any]:
     if on_progress is not None:
         on_progress(f"正在调用「{agent['name']}」")
@@ -115,15 +117,22 @@ def run_sub_agent(
             "如果不需要改文件，writes 用空数组。path 只能是 大纲.md、世界观.md、人物设定.md 或 章节/某章.md。\n\n"
             f"共享资料：\n{context}\n\n用户说：{message}"
         )
-        raw = complete_for_user(
-            db,
-            fernet,
-            user_id,
-            [
-                {"role": "system", "content": agent["prompt"]},
-                {"role": "user", "content": prompt},
-            ],
-        )
+        messages = [
+            {"role": "system", "content": agent["prompt"]},
+            {"role": "user", "content": prompt},
+        ]
+        if on_delta is None:
+            raw = complete_for_user(db, fernet, user_id, messages)
+        else:
+            # 直接和子智能体对话时流式显示；模型输出是 JSON，增量提取 reply 字段的文本。
+            extractor = JsonReplyStreamExtractor()
+
+            def emit(piece: str) -> None:
+                visible = extractor.feed(piece)
+                if visible:
+                    on_delta(visible)
+
+            raw = complete_for_user(db, fernet, user_id, messages, on_delta=emit)
         parsed = parse_json_object(raw) or {"reply": raw, "writes": []}
         reply = str(parsed.get("reply") or raw)
         writes = parsed.get("writes") if isinstance(parsed.get("writes"), list) else []
@@ -184,6 +193,8 @@ def run_main_agent(
     fernet,
     user_id: str,
     on_progress=None,
+    on_delta=None,
+    on_subagent=None,
     turn_id: str | None = None,
 ) -> dict[str, Any]:
     registry = load_registry(folder)
@@ -228,6 +239,8 @@ def run_main_agent(
                     kind="subagent",
                     agent_name=str(agent.get("name") or agent_id),
                 )
+            if on_subagent is not None:
+                on_subagent(str(agent.get("name") or agent_id), str(result.get("reply") or ""))
         if on_progress is not None:
             on_progress("正在汇总回复")
         summary_input = json.dumps(sub_results, ensure_ascii=False, indent=2) if sub_results else "没有调用子智能体。"
@@ -245,6 +258,7 @@ def run_main_agent(
                     ),
                 },
             ],
+            on_delta=on_delta,
         )
         state["reply"] = reply
         state["invoked_agents"] = invoked
@@ -334,15 +348,36 @@ def execute_chat_turn(
     db: Session,
     fernet,
     user_id: str,
+    on_event=None,
 ) -> dict[str, Any]:
-    """执行已经接收的这一轮生成。失败时保留用户消息和已写出的中间回复，并记录失败原因。"""
+    """执行已经接收的这一轮生成。失败时保留用户消息和已写出的中间回复，并记录失败原因。
+
+    on_event 用于向页面实时推送事件（progress / delta / subagent / done / error）；
+    不传时行为与以前一致，状态和结果仍写入文件供轮询。
+    """
     registry = load_registry(folder)
     agent = _find_agent(registry, agent_id)
     if agent is None:
         raise LlmError("invalid_agent", "找不到这个智能体")
 
+    def emit(event: dict[str, Any]) -> None:
+        if on_event is None:
+            return
+        try:
+            on_event(event)
+        except Exception:  # noqa: BLE001  推送失败不应影响生成本身
+            logger.debug("推送对话事件失败", exc_info=True)
+
     def on_progress(text: str) -> None:
         save_status(folder, agent_id, status="running", progress=text, turn_id=turn_id)
+        emit({"type": "progress", "text": text})
+
+    def on_delta(text: str) -> None:
+        if text:
+            emit({"type": "delta", "text": text})
+
+    def on_subagent(name: str, reply: str) -> None:
+        emit({"type": "subagent", "agent_name": name, "content": reply})
 
     try:
         if agent_id == "main":
@@ -353,6 +388,8 @@ def execute_chat_turn(
                 fernet=fernet,
                 user_id=user_id,
                 on_progress=on_progress,
+                on_delta=on_delta,
+                on_subagent=on_subagent,
                 turn_id=turn_id,
             )
         else:
@@ -364,17 +401,20 @@ def execute_chat_turn(
                 fernet=fernet,
                 user_id=user_id,
                 on_progress=on_progress,
+                on_delta=on_delta,
             )
     except Exception as exc:
+        error_text = exc.message if isinstance(exc, LlmError) else "生成失败，请稍后重试"
         try:
-            error_text = exc.message if isinstance(exc, LlmError) else "生成失败，请稍后重试"
             save_status(folder, agent_id, status="error", progress="", turn_id=turn_id, error=error_text)
         except (WorkspaceError, OSError):
             pass
+        emit({"type": "error", "turn_id": turn_id, "message": error_text})
         raise
     append_history(folder, agent_id, "assistant", result["reply"], turn_id=turn_id, kind="final")
     save_status(folder, agent_id, status="done", progress="", turn_id=turn_id)
     result["turn_id"] = turn_id
+    emit({"type": "done", "turn_id": turn_id, "agent_id": agent_id, "reply": result["reply"]})
     return result
 
 
@@ -387,6 +427,7 @@ def run_chat_turn_in_background(
     turn_id: str,
     fernet,
     user_id: str,
+    on_event=None,
 ) -> None:
     """在后台线程里执行这一轮。使用独立的数据库会话，失败原因写入状态文件供页面轮询。"""
     db = session_factory()
@@ -399,6 +440,7 @@ def run_chat_turn_in_background(
             db=db,
             fernet=fernet,
             user_id=user_id,
+            on_event=on_event,
         )
     except Exception as exc:  # noqa: BLE001  失败原因已写入状态文件
         logger.info("后台生成结束但未成功：%s", exc)
@@ -409,6 +451,11 @@ def run_chat_turn_in_background(
             if current.get("status") == "running" and current.get("turn_id") == turn_id:
                 error_text = exc.message if isinstance(exc, LlmError) else "生成失败，请稍后重试"
                 save_status(folder, agent_id, status="error", progress="", turn_id=turn_id, error=error_text)
+                if on_event is not None:
+                    try:
+                        on_event({"type": "error", "turn_id": turn_id, "message": error_text})
+                    except Exception:  # noqa: BLE001
+                        pass
         except Exception:  # noqa: BLE001
             pass
     finally:

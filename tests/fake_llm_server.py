@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from typing import Any
@@ -12,6 +13,17 @@ class FakeLlmState:
     def __init__(self) -> None:
         self.valid_key = "sk-fake-" + secrets.token_hex(8)
         self.models = ["fake-chat", "fake-chat-mini"]
+        # 流式响应配置：测试可调整分段大小、每段延时，或让服务端忽略 stream 退回 JSON。
+        self.stream_chunk_size = 8
+        self.stream_delay = 0.0
+        self.ignore_stream = False
+        self.stream_requests = 0
+
+    def reset_stream(self) -> None:
+        self.stream_chunk_size = 8
+        self.stream_delay = 0.0
+        self.ignore_stream = False
+        self.stream_requests = 0
 
 
 STATE = FakeLlmState()
@@ -61,6 +73,9 @@ class FakeLlmHandler(BaseHTTPRequestHandler):
             self._send(404, {"error": {"message": f"model {model} not found", "code": "model_not_found"}})
             return
         content = _fake_reply(payload.get("messages") or [])
+        if payload.get("stream") and not STATE.ignore_stream:
+            self._send_stream(content)
+            return
         self._send(
             200,
             {
@@ -69,6 +84,24 @@ class FakeLlmHandler(BaseHTTPRequestHandler):
                 ]
             },
         )
+
+    def _send_stream(self, content: str) -> None:
+        """按 SSE 格式分段返回内容，模拟服务商的流式接口。"""
+        STATE.stream_requests += 1
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        size = max(1, int(STATE.stream_chunk_size))
+        for start in range(0, len(content), size):
+            piece = content[start : start + size]
+            chunk = {"choices": [{"delta": {"content": piece}}]}
+            self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
+            self.wfile.flush()
+            if STATE.stream_delay:
+                time.sleep(STATE.stream_delay)
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
 
 
 def _joined_messages(messages: list[dict[str, Any]]) -> str:

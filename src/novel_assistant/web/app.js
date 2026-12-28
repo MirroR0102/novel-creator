@@ -534,7 +534,13 @@ function paintChatLog(body, history) {
   if (running && !historyHasAssistantReply(messages, pending || { message: "", turnId: history.turn_id })) {
     const bubble = document.createElement("div");
     bubble.className = "bubble assistant pending";
-    bubble.textContent = (pending && pending.progress) || history.progress || "正在生成…";
+    bubble.id = "stream-bubble";
+    if (pending && pending.streamText) {
+      bubble.classList.add("streaming");
+      fillMarkdown(bubble, pending.streamText);
+    } else {
+      bubble.textContent = (pending && pending.progress) || history.progress || "正在生成…";
+    }
     log.appendChild(bubble);
   } else if (history.status === "interrupted" && !pending) {
     const bubble = document.createElement("div");
@@ -554,6 +560,184 @@ function syncSendButton() {
   const send = document.querySelector("#send-chat");
   if (!send) return;
   send.disabled = Boolean(pendingForCurrent());
+}
+
+function parseSseChunk(chunk) {
+  const lines = chunk.split("\n");
+  const dataLines = [];
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/\r$/, "");
+    if (!line || line.startsWith(":")) continue;
+    if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+  }
+  if (!dataLines.length) return null;
+  try {
+    return JSON.parse(dataLines.join("\n"));
+  } catch {
+    return null;
+  }
+}
+
+function stopStream(pending) {
+  if (!pending) return;
+  if (pending.streamAbort) {
+    try {
+      pending.streamAbort.abort();
+    } catch {
+      // 已经结束的流忽略
+    }
+    pending.streamAbort = null;
+  }
+  pending.streaming = false;
+}
+
+function updateStreamingBubble(pending) {
+  const body = document.querySelector("#chat-body");
+  if (!body) return;
+  const bubble = body.querySelector("#stream-bubble");
+  if (!bubble) return;
+  if (pending.streamText) {
+    bubble.classList.add("streaming");
+    fillMarkdown(bubble, pending.streamText);
+  } else {
+    bubble.classList.remove("streaming", "md-body");
+    bubble.textContent = pending.progress || "正在生成…";
+  }
+  body.scrollTop = body.scrollHeight;
+}
+
+function appendSubagentBubble(agentName, content) {
+  const body = document.querySelector("#chat-body");
+  if (!body) return;
+  const log = body.querySelector("#chat-log");
+  if (!log) return;
+  appendChatBubble(log, { role: "assistant", kind: "subagent", agent_name: agentName, content: content || "" });
+  const pendingBubble = log.querySelector("#stream-bubble");
+  if (pendingBubble) log.appendChild(pendingBubble);
+  body.scrollTop = body.scrollHeight;
+}
+
+function refreshChatView(novelId, agentId) {
+  if (!state.novel || state.novel.id !== novelId || state.agentId !== agentId || state.view !== "chat") return;
+  const body = document.querySelector("#chat-body");
+  if (!body) return;
+  api(`/api/novels/${novelId}/chat/${agentId}`, { headers: authHeaders() })
+    .then((history) => {
+      if (!state.novel || state.novel.id !== novelId || state.agentId !== agentId || state.view !== "chat") return;
+      state.viewWatchSignature = historySignature(history);
+      paintChatLog(body, history);
+      syncSendButton();
+    })
+    .catch(() => {});
+}
+
+function handleStreamEvent(key, pending, event) {
+  const current = state.pendingChats[key];
+  if (!current || !event) return;
+  const viewing = state.novel && state.novel.id === pending.novelId && state.agentId === pending.agentId && state.view === "chat";
+  if (event.type === "snapshot") {
+    if (event.turn_id) current.turnId = event.turn_id;
+    if (event.progress) current.progress = event.progress;
+    if (event.partial) current.streamText = event.partial;
+    if (viewing) {
+      // 重新拉一次对话记录，补上订阅前已经写入的子智能体中间回复。
+      refreshChatView(pending.novelId, pending.agentId);
+      updateStreamingBubble(current);
+    }
+    return;
+  }
+  if (event.type === "progress") {
+    if (event.text) current.progress = event.text;
+    if (viewing) updateStreamingBubble(current);
+    return;
+  }
+  if (event.type === "delta") {
+    if (event.text) current.streamText = (current.streamText || "") + event.text;
+    if (viewing) updateStreamingBubble(current);
+    return;
+  }
+  if (event.type === "subagent") {
+    if (viewing) appendSubagentBubble(event.agent_name, event.content);
+    return;
+  }
+  if (event.type === "done") {
+    stopStream(current);
+    delete state.pendingChats[key];
+    stopPollingIfIdle();
+    if (viewing) {
+      refreshChatView(pending.novelId, pending.agentId);
+      setError("");
+    }
+    syncSendButton();
+    return;
+  }
+  if (event.type === "error") {
+    stopStream(current);
+    delete state.pendingChats[key];
+    stopPollingIfIdle();
+    if (viewing) {
+      refreshChatView(pending.novelId, pending.agentId);
+      setError(event.message || "生成失败，请稍后重试");
+    }
+    syncSendButton();
+    return;
+  }
+  if (event.type === "idle") {
+    // 没有正在生成的轮次（已经结束或服务重启过）：交给轮询读对话记录来收尾。
+    stopStream(current);
+    ensurePolling();
+    pollPendingChats().catch(() => {});
+  }
+}
+
+function openChatStream(novelId, agentId, key) {
+  const pending = state.pendingChats[key];
+  if (!pending || pending.streaming) return;
+  if (typeof fetch !== "function" || !window.ReadableStream || !window.TextDecoder) return;
+  pending.streaming = true;
+  pending.streamText = pending.streamText || "";
+  const controller = new AbortController();
+  pending.streamAbort = controller;
+  const url = `/api/novels/${novelId}/chat/${agentId}/stream`;
+  fetch(url, { headers: authHeaders(), signal: controller.signal })
+    .then(async (response) => {
+      const contentType = response.headers.get("content-type") || "";
+      if (!response.ok || !contentType.includes("text/event-stream") || !response.body) {
+        throw new Error("stream unavailable");
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let index;
+        while ((index = buffer.indexOf("\n\n")) >= 0) {
+          const chunk = buffer.slice(0, index);
+          buffer = buffer.slice(index + 2);
+          const event = parseSseChunk(chunk);
+          if (event) handleStreamEvent(key, pending, event);
+        }
+      }
+      const current = state.pendingChats[key];
+      if (current && current.streaming) {
+        // 连接正常关闭却没收到结束事件，改用轮询兜底。
+        current.streaming = false;
+        ensurePolling();
+      }
+    })
+    .catch(() => {
+      const current = state.pendingChats[key];
+      if (current && current.streaming) {
+        current.streaming = false;
+        ensurePolling();
+      }
+    });
+}
+
+function pendingNeedsPolling() {
+  return Object.values(state.pendingChats).some((pending) => !pending.streaming);
 }
 
 function historySignature(history) {
@@ -593,8 +777,10 @@ async function watchCurrentChat() {
       turnId: history.turn_id || (lastUser && lastUser.turn_id) || "",
       progress: history.progress || "正在生成…",
       notice: "",
+      streamText: "",
       delegated: Boolean(lastUser && lastUser.kind === "delegated"),
     };
+    openChatStream(novelId, agentId, key);
     ensurePolling();
   }
   const signature = historySignature(history);
@@ -617,7 +803,9 @@ async function renderChat(body) {
       turnId: history.turn_id || (lastUser && lastUser.turn_id) || "",
       progress: history.progress || "正在生成…",
       notice: "",
+      streamText: "",
     };
+    openChatStream(state.novel.id, state.agentId, key);
     ensurePolling();
   }
   const pending = state.pendingChats[key];
@@ -642,13 +830,14 @@ async function renderChat(body) {
 
 function ensurePolling() {
   if (state.pollTimer) return;
+  if (!pendingNeedsPolling()) return;
   state.pollTimer = setInterval(() => {
     pollPendingChats().catch(() => {});
   }, 1500);
 }
 
 function stopPollingIfIdle() {
-  if (Object.keys(state.pendingChats).length) return;
+  if (pendingNeedsPolling()) return;
   if (state.pollTimer) {
     clearInterval(state.pollTimer);
     state.pollTimer = null;
@@ -658,6 +847,7 @@ function stopPollingIfIdle() {
 async function pollPendingChats() {
   const entries = Object.entries(state.pendingChats);
   for (const [key, pending] of entries) {
+    if (pending.streaming) continue;
     let history;
     try {
       history = await api(`/api/novels/${pending.novelId}/chat/${pending.agentId}`, { headers: authHeaders() });
@@ -704,6 +894,7 @@ function showPendingLocally(message) {
   appendChatBubble(target, { role: "user", content: message });
   const pending = document.createElement("div");
   pending.className = "bubble assistant pending";
+  pending.id = "stream-bubble";
   pending.textContent = "正在生成…";
   target.appendChild(pending);
   body.scrollTop = body.scrollHeight;
@@ -726,12 +917,12 @@ async function sendChat() {
     beforeCount: null,
     progress: "正在生成…",
     notice: "",
+    streamText: "",
   };
   input.value = "";
   setError("");
   showPendingLocally(message);
   syncSendButton();
-  ensurePolling();
   try {
     const before = await api(`/api/novels/${novelId}/chat/${agentId}`, { headers: authHeaders() });
     if (state.pendingChats[key]) {
@@ -747,12 +938,10 @@ async function sendChat() {
       headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ agent_id: agentId, message }),
     });
-    // 后台生成：发送接口只表示已接收。保持等待状态，由轮询显示过程和结果。
+    // 后台生成：发送接口只表示已接收。接着用 SSE 接收进度和逐段回复，失败时回退轮询。
     if (result && result.turn_id && state.pendingChats[key]) state.pendingChats[key].turnId = result.turn_id;
+    openChatStream(novelId, agentId, key);
     ensurePolling();
-    if (state.novel && state.novel.id === novelId && state.agentId === agentId && state.view === "chat") {
-      await pollPendingChats().catch(() => {});
-    }
   } catch (err) {
     const gateway = err.gateway || err.name === "TypeError";
     if (gateway) {
@@ -763,9 +952,11 @@ async function sendChat() {
           setError(pending.notice);
         }
       }
+      openChatStream(novelId, agentId, key);
       ensurePolling();
       return;
     }
+    stopStream(state.pendingChats[key]);
     delete state.pendingChats[key];
     stopPollingIfIdle();
     if (state.novel && state.novel.id === novelId && state.agentId === agentId && state.view === "chat") {
