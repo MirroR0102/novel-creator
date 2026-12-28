@@ -167,3 +167,30 @@ class ChapterSaveResponse(BaseModel):
     count: int
     total_words: int
     target_words: int = 0
+
+
+class ChapterVersionItem(BaseModel):
+    id: str
+    created_at: str
+    source: str
+    source_label: str
+    title: str
+    words: int
+
+
+class ChapterHistoryList(BaseModel):
+    path: str
+    versions: list[ChapterVersionItem]
+
+
+class ChapterVersionDetail(ChapterVersionItem):
+    content: str
+
+
+class ChapterRestoreRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=300)
+    base_mtime: float | None = None
+
+
+class ChapterRestoreResponse(ChapterSaveResponse):
+    restored: ChapterVersionItem

@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import time
 from datetime import datetime
 from pathlib import Path
-from uuid import uuid4
 
+from novel_assistant.chapter_history import (
+    ChapterHistoryError,
+    atomic_write_text,
+    count_words,
+    get_history_version,
+    list_history,
+    snapshot_chapter,
+)
 from novel_assistant.conversations import load_status
 from novel_assistant.workspace import (
     CHAPTER_DIR,
@@ -26,19 +31,10 @@ MAX_CHAPTER_BYTES = 2 * 1024 * 1024
 class ChapterConflictError(WorkspaceError):
     """章节保存冲突：文件已被更新，或写作智能体正在生成。"""
 
-_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
-_WORD_RE = re.compile(r"[A-Za-z0-9]+")
 _ARABIC_CHAPTER_RE = re.compile(r"第\s*([0-9]+)\s*章")
 _CHINESE_CHAPTER_RE = re.compile(r"第\s*([零〇一二三四五六七八九十百两]+)\s*章")
 _CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 _CN_UNITS = {"十": 10, "百": 100}
-
-
-def count_words(text: str) -> int:
-    """统计字数：中文按字计，连续英文/数字按一个词计，忽略空白与标点。"""
-    if not text:
-        return 0
-    return len(_CJK_RE.findall(text)) + len(_WORD_RE.findall(text))
 
 
 def _chinese_to_int(raw: str) -> int | None:
@@ -138,21 +134,6 @@ def list_chapters(folder: Path) -> dict:
     }
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    """先写临时文件再替换，避免中途失败把原章节写坏。"""
-    tmp = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    for attempt in range(50):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            if attempt == 49:
-                tmp.unlink(missing_ok=True)
-                raise
-            time.sleep(0.02)
-
-
 def save_chapter_content(folder: Path, relative: str, content: str, base_mtime: float | None = None) -> dict:
     """手动编辑已有章节并写回原文件，返回更新后的章节与全书统计。"""
     ensure_novel_alive(folder)
@@ -182,7 +163,8 @@ def save_chapter_content(folder: Path, relative: str, content: str, base_mtime: 
             raise ChapterConflictError("这一章刚刚被更新过，请刷新页面查看最新内容后再编辑")
     existing = path.read_text(encoding="utf-8", errors="replace")
     if existing != content:
-        _atomic_write_text(path, content)
+        snapshot_chapter(folder, safe.as_posix(), "manual")
+        atomic_write_text(path, content)
         append_changelog(folder, "用户", f"手动编辑了 {safe.as_posix()}")
     info = list_chapters(folder)
     item = next((chapter for chapter in info["chapters"] if chapter["path"] == safe.as_posix()), None)
@@ -193,6 +175,83 @@ def save_chapter_content(folder: Path, relative: str, content: str, base_mtime: 
         "count": info["count"],
         "total_words": info["total_words"],
         "target_words": info["target_words"],
+    }
+
+
+def _chapter_target(folder: Path, relative: str) -> Path:
+    safe = _safe_relative_path(relative)
+    if safe.parts[0] != CHAPTER_DIR or len(safe.parts) != 2 or safe.suffix != ".md":
+        raise WorkspaceError("只能查看章节文件的历史记录")
+    if safe.name == TOC_NAME:
+        raise WorkspaceError("目录.md 没有章节历史记录")
+    return safe
+
+
+def list_chapter_history(folder: Path, relative: str) -> dict:
+    ensure_novel_alive(folder)
+    safe = _chapter_target(folder, relative)
+    try:
+        versions = list_history(folder, safe.as_posix())
+    except ChapterHistoryError as exc:
+        raise WorkspaceError(exc.message) from None
+    return {"path": safe.as_posix(), "versions": versions}
+
+
+def read_chapter_history(folder: Path, relative: str, version_id: str) -> dict:
+    ensure_novel_alive(folder)
+    safe = _chapter_target(folder, relative)
+    try:
+        return get_history_version(folder, safe.as_posix(), version_id)
+    except ChapterHistoryError as exc:
+        raise WorkspaceError(exc.message) from None
+
+
+def restore_chapter_history(
+    folder: Path,
+    relative: str,
+    version_id: str,
+    base_mtime: float | None = None,
+) -> dict:
+    """把章节恢复到指定历史版本；当前内容会先存入历史，恢复本身也可撤销。"""
+    ensure_novel_alive(folder)
+    safe = _chapter_target(folder, relative)
+    path = folder / safe
+    if not path.exists() or not path.is_file():
+        raise WorkspaceError("章节不存在或已被删除")
+    if load_status(folder, "chapters").get("status") == "running":
+        raise ChapterConflictError("「分章节写作」智能体正在生成中，请等它完成后再恢复")
+    current_mtime = path.stat().st_mtime
+    if base_mtime is not None:
+        try:
+            base = float(base_mtime)
+        except (TypeError, ValueError):
+            raise WorkspaceError("章节版本信息不正确") from None
+        if abs(current_mtime - base) > 1e-6:
+            raise ChapterConflictError("这一章刚刚被更新过，请刷新页面查看最新内容后再恢复")
+    try:
+        version = get_history_version(folder, safe.as_posix(), version_id)
+    except ChapterHistoryError as exc:
+        raise WorkspaceError(exc.message) from None
+    existing = path.read_text(encoding="utf-8", errors="replace")
+    if existing != version["content"]:
+        snapshot_chapter(folder, safe.as_posix(), "restore")
+        atomic_write_text(path, version["content"])
+        append_changelog(
+            folder,
+            "用户",
+            f"把 {safe.as_posix()} 恢复到 {version['created_at']} 的版本",
+        )
+    info = list_chapters(folder)
+    item = next((chapter for chapter in info["chapters"] if chapter["path"] == safe.as_posix()), None)
+    if item is None:
+        raise WorkspaceError("章节不存在或已被删除")
+    restored = {key: version[key] for key in ("id", "created_at", "source", "source_label", "title", "words")}
+    return {
+        "chapter": item,
+        "count": info["count"],
+        "total_words": info["total_words"],
+        "target_words": info["target_words"],
+        "restored": restored,
     }
 
 

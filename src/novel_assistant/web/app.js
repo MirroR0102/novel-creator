@@ -12,6 +12,8 @@ const state = {
   chapterDraft: "",
   chapterOriginal: "",
   chapterMtime: 0,
+  chapterHistoryOpen: false,
+  chapterHistoryPreview: "",
   view: "chat",
   settings: null,
   providers: [],
@@ -29,6 +31,41 @@ const $ = (html) => {
   box.innerHTML = html.trim();
   return box.firstElementChild;
 };
+
+function confirmDialog({ title = "请确认", message = "", confirmText = "确定", cancelText = "取消", danger = false } = {}) {
+  return new Promise((resolve) => {
+    document.querySelector("#confirm-dialog")?.remove();
+    const mask = $(
+      `<div class="modal-mask" id="confirm-dialog" role="dialog" aria-modal="true" aria-label="${escapeHtml(title)}">
+        <div class="modal-card stack confirm-card">
+          <h3>${escapeHtml(title)}</h3>
+          <p class="confirm-message">${escapeHtml(message)}</p>
+          <div class="row confirm-actions">
+            <button class="btn secondary" id="confirm-cancel" type="button">${escapeHtml(cancelText)}</button>
+            <button class="btn ${danger ? "danger" : ""}" id="confirm-ok" type="button">${escapeHtml(confirmText)}</button>
+          </div>
+        </div>
+      </div>`
+    );
+    document.body.appendChild(mask);
+    const done = (value) => {
+      document.removeEventListener("keydown", onKey);
+      mask.remove();
+      resolve(value);
+    };
+    const onKey = (event) => {
+      if (event.key === "Escape") done(false);
+      if (event.key === "Enter") done(true);
+    };
+    document.addEventListener("keydown", onKey);
+    mask.addEventListener("click", (event) => {
+      if (event.target === mask) done(false);
+    });
+    mask.querySelector("#confirm-cancel").addEventListener("click", () => done(false));
+    mask.querySelector("#confirm-ok").addEventListener("click", () => done(true));
+    mask.querySelector("#confirm-ok").focus();
+  });
+}
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const ALLOWED_IMPORT_SUFFIXES = [".txt", ".md", ".markdown"];
@@ -162,7 +199,7 @@ async function loadApp() {
 }
 
 async function selectNovel(novelId, agentId = "main", rerender = true) {
-  if (!confirmDiscardChapterEdit()) return;
+  if (!(await confirmDiscardChapterEdit())) return;
   resetChapterEdit();
   state.novel = state.novels.find((item) => item.id === novelId) || await api(`/api/novels/${novelId}`, { headers: authHeaders() });
   state.registries[novelId] = await api(`/api/novels/${novelId}/agents`, { headers: authHeaders() });
@@ -265,6 +302,8 @@ function renderSidebar(sidebar) {
         await selectNovel(novel.id, state.agentId, false);
         state.view = "chapters";
         state.chapterPath = "";
+        state.chapterHistoryOpen = false;
+        state.chapterHistoryPreview = "";
         await renderShell();
       });
       sub.appendChild(chaptersBtn);
@@ -301,8 +340,8 @@ function renderSidebar(sidebar) {
       await selectNovel(novelId, "main");
     });
   });
-  sidebar.querySelector("#logout").addEventListener("click", () => {
-    if (!confirmDiscardChapterEdit()) return;
+  sidebar.querySelector("#logout").addEventListener("click", async () => {
+    if (!(await confirmDiscardChapterEdit())) return;
     resetChapterEdit();
     localStorage.removeItem("token");
     state.token = "";
@@ -310,7 +349,7 @@ function renderSidebar(sidebar) {
   });
   sidebar.querySelector("#create-novel").addEventListener("click", createNovel);
   sidebar.querySelector("#open-settings").addEventListener("click", async () => {
-    if (!confirmDiscardChapterEdit()) return;
+    if (!(await confirmDiscardChapterEdit())) return;
     resetChapterEdit();
     state.view = "settings";
     state.sidebarOpen = false;
@@ -392,7 +431,13 @@ function openPasswordDialog() {
 async function deleteNovel(novelId) {
   const novel = state.novels.find((item) => item.id === novelId);
   if (!novel) return;
-  const ok = window.confirm(`确定删除小说「${novel.title}」吗？删除后，这本小说的共享资料、对话记录和子智能体都会一起删除，且不能恢复。`);
+  const ok = await confirmDialog({
+    title: "删除小说",
+    message: `确定删除小说「${novel.title}」吗？删除后，这本小说的共享资料、对话记录和子智能体都会一起删除，且不能恢复。`,
+    confirmText: "删除",
+    cancelText: "取消",
+    danger: true,
+  });
   if (!ok) return;
   try {
     await api(`/api/novels/${novelId}`, { method: "DELETE", headers: authHeaders() });
@@ -1021,6 +1066,8 @@ async function renderChapters(main) {
   if (state.chapterPath) {
     if (state.chapterEditing) {
       renderChapterEditor(body, info, state.chapterPath);
+    } else if (state.chapterHistoryOpen) {
+      await renderChapterHistory(body, info, state.chapterPath);
     } else {
       await renderChapterReader(body, info, state.chapterPath);
     }
@@ -1073,6 +1120,8 @@ async function renderChapters(main) {
       `;
       btn.addEventListener("click", async () => {
         state.chapterPath = chapter.path;
+        state.chapterHistoryOpen = false;
+        state.chapterHistoryPreview = "";
         await renderShell();
       });
       list.appendChild(btn);
@@ -1138,6 +1187,7 @@ async function renderChapterReader(body, info, path) {
       <div class="chapter-reader-head row">
         <button class="btn secondary" id="back-chapters" type="button">← 返回章节列表</button>
         <button class="btn ghost" id="download-chapter" type="button">下载本章</button>
+        <button class="btn ghost" id="history-chapter" type="button" disabled>历史</button>
         <button class="btn" id="edit-chapter" type="button" disabled>编辑</button>
       </div>
       <article class="file-article md-body" id="chapter-reader">正在读取…</article>
@@ -1145,10 +1195,13 @@ async function renderChapterReader(body, info, path) {
   `;
   body.querySelector("#back-chapters").addEventListener("click", async () => {
     state.chapterPath = "";
+    state.chapterHistoryOpen = false;
+    state.chapterHistoryPreview = "";
     await renderShell();
   });
   const downloadBtn = body.querySelector("#download-chapter");
   const editBtn = body.querySelector("#edit-chapter");
+  const historyBtn = body.querySelector("#history-chapter");
   const reader = body.querySelector("#chapter-reader");
   if (!chapter) {
     reader.textContent = "章节不存在或已被删除。";
@@ -1156,6 +1209,12 @@ async function renderChapterReader(body, info, path) {
     return;
   }
   downloadBtn.addEventListener("click", () => downloadChapter(chapter));
+  historyBtn.disabled = false;
+  historyBtn.addEventListener("click", async () => {
+    state.chapterHistoryOpen = true;
+    state.chapterHistoryPreview = "";
+    await renderShell();
+  });
   let rawContent = "";
   try {
     const file = await api(`/api/novels/${state.novel.id}/files/${encodePath(path)}`, { headers: authHeaders() });
@@ -1179,9 +1238,15 @@ function chapterEditDirty() {
   return state.chapterEditing && state.chapterDraft !== state.chapterOriginal;
 }
 
-function confirmDiscardChapterEdit() {
+async function confirmDiscardChapterEdit() {
   if (!chapterEditDirty()) return true;
-  return window.confirm("章节还有未保存的修改，确定放弃吗？");
+  return confirmDialog({
+    title: "放弃修改",
+    message: "章节还有未保存的修改，确定放弃吗？",
+    confirmText: "放弃修改",
+    cancelText: "继续编辑",
+    danger: true,
+  });
 }
 
 function resetChapterEdit() {
@@ -1189,6 +1254,8 @@ function resetChapterEdit() {
   state.chapterDraft = "";
   state.chapterOriginal = "";
   state.chapterMtime = 0;
+  state.chapterHistoryOpen = false;
+  state.chapterHistoryPreview = "";
 }
 
 function countDraftWords(text) {
@@ -1205,6 +1272,128 @@ function showToast(message) {
   node.textContent = message;
   document.body.appendChild(node);
   setTimeout(() => node.remove(), 2400);
+}
+
+async function renderChapterHistory(body, info, path) {
+  const chapter = (info.chapters || []).find((item) => item.path === path);
+  if (!chapter) {
+    body.innerHTML = `
+      <div class="panel-page chapters-page">
+        <div class="chapter-reader-head row">
+          <button class="btn secondary" id="back-reader" type="button">← 返回阅读</button>
+        </div>
+        <div class="empty chapter-empty">章节不存在或已被删除。</div>
+      </div>
+    `;
+    body.querySelector("#back-reader").addEventListener("click", async () => {
+      state.chapterHistoryOpen = false;
+      state.chapterPath = "";
+      await renderShell();
+    });
+    return;
+  }
+  let versions = [];
+  let loadError = "";
+  try {
+    const data = await api(`/api/novels/${state.novel.id}/chapters/history?path=${encodeURIComponent(path)}`, { headers: authHeaders() });
+    versions = data.versions || [];
+  } catch (err) {
+    loadError = err.message || "读取历史版本失败";
+  }
+  body.innerHTML = `
+    <div class="panel-page chapters-page">
+      <div class="chapter-reader-head row">
+        <button class="btn secondary" id="back-reader" type="button">← 返回阅读</button>
+        <span class="muted">每章保留最近 10 个历史版本</span>
+      </div>
+      <div class="history-list" id="history-list"></div>
+      <div class="error" data-error>${escapeHtml(loadError)}</div>
+      <article class="file-article md-body history-preview" id="history-preview" hidden></article>
+    </div>
+  `;
+  body.querySelector("#back-reader").addEventListener("click", async () => {
+    state.chapterHistoryOpen = false;
+    state.chapterHistoryPreview = "";
+    await renderShell();
+  });
+  const list = body.querySelector("#history-list");
+  const preview = body.querySelector("#history-preview");
+  const errorNode = body.querySelector("[data-error]");
+  if (!versions.length) {
+    list.innerHTML = `<div class="empty chapter-empty">${loadError ? "历史版本读取失败。" : "这一章还没有历史版本。每次手动编辑、智能体写入或恢复前，旧内容都会自动保存在这里。"}</div>`;
+    return;
+  }
+  const previewVersion = async (version, button) => {
+    button.disabled = true;
+    errorNode.textContent = "";
+    try {
+      const detail = await api(
+        `/api/novels/${state.novel.id}/chapters/history/${encodeURIComponent(version.id)}?path=${encodeURIComponent(path)}`,
+        { headers: authHeaders() }
+      );
+      preview.hidden = false;
+      fillMarkdown(preview, detail.content || "");
+      if (preview.scrollIntoView) preview.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (err) {
+      errorNode.textContent = err.message || "读取历史版本失败";
+    } finally {
+      button.disabled = false;
+    }
+  };
+  const restoreVersion = async (version, button) => {
+    const first = await confirmDialog({
+      title: "恢复历史版本",
+      message: `确定把这一章恢复到 ${version.created_at}（${version.source_label}，${formatNumber(version.words)} 字）的版本吗？当前内容会先保存到历史记录。`,
+      confirmText: "下一步",
+      cancelText: "取消",
+    });
+    if (!first) return;
+    const second = await confirmDialog({
+      title: "再次确认恢复",
+      message: `恢复后，当前章节正文会被 ${version.created_at} 的版本覆盖。确定继续吗？`,
+      confirmText: "确认恢复",
+      cancelText: "再想想",
+      danger: true,
+    });
+    if (!second) return;
+    button.disabled = true;
+    errorNode.textContent = "";
+    try {
+      const result = await api(
+        `/api/novels/${state.novel.id}/chapters/history/${encodeURIComponent(version.id)}/restore`,
+        {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ path, base_mtime: typeof chapter.mtime === "number" ? chapter.mtime : 0 }),
+        }
+      );
+      resetChapterEdit();
+      await renderShell();
+      showToast(`已恢复到 ${version.created_at} 的版本，共 ${formatNumber(result.chapter.words)} 字`);
+    } catch (err) {
+      button.disabled = false;
+      errorNode.textContent = err.message || "恢复失败";
+    }
+  };
+  versions.forEach((version) => {
+    const item = document.createElement("div");
+    item.className = "history-item";
+    item.innerHTML = `
+      <div class="history-item-main">
+        <div class="history-item-title">${escapeHtml(version.title || chapter.title)}</div>
+        <div class="history-item-meta">${escapeHtml(version.created_at)} · ${escapeHtml(version.source_label)} · ${formatNumber(version.words)} 字</div>
+      </div>
+      <div class="history-item-actions">
+        <button class="btn ghost history-preview-btn" type="button">预览</button>
+        <button class="btn secondary history-restore-btn" type="button">恢复此版本</button>
+      </div>
+    `;
+    const previewBtn = item.querySelector(".history-preview-btn");
+    const restoreBtn = item.querySelector(".history-restore-btn");
+    previewBtn.addEventListener("click", () => previewVersion(version, previewBtn));
+    restoreBtn.addEventListener("click", () => restoreVersion(version, restoreBtn));
+    list.appendChild(item);
+  });
 }
 
 function renderChapterEditor(body, info, path) {
@@ -1254,7 +1443,7 @@ function renderChapterEditor(body, info, path) {
     updateWords();
   });
   const cancelEdit = async () => {
-    if (!confirmDiscardChapterEdit()) return;
+    if (!(await confirmDiscardChapterEdit())) return;
     resetChapterEdit();
     await renderShell();
   };

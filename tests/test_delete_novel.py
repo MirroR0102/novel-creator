@@ -88,5 +88,5 @@ def test_sub_agents_cannot_be_deleted(client, data_dir: Path):
     assert "novel-delete" in script
     assert "dataset.deleteNovel" in script
     assert "deleteNovel" in script
-    assert "window.confirm" in script
+    assert "confirmDialog" in script
     assert "data-delete-agent" not in script

@@ -13,8 +13,11 @@ from sqlalchemy.orm import Session
 
 from novel_assistant.chapters import (
     ChapterConflictError,
+    list_chapter_history,
     list_chapters,
     next_chapter_prompt,
+    read_chapter_history,
+    restore_chapter_history,
     save_chapter_content,
     save_chapter_settings,
 )
@@ -28,9 +31,13 @@ from novel_assistant.stream_bus import stream_key
 from novel_assistant.schemas import (
     ChapterContentUpdate,
     ChapterContinueResponse,
+    ChapterHistoryList,
     ChapterListPublic,
+    ChapterRestoreRequest,
+    ChapterRestoreResponse,
     ChapterSaveResponse,
     ChapterSettingsUpdate,
+    ChapterVersionDetail,
     ChatHistoryPublic,
     ChatRequest,
     ChatResponse,
@@ -478,6 +485,66 @@ def update_chapter_content(
     except WorkspaceError as exc:
         _raise_workspace(exc)
     raise HTTPException(status_code=500, detail="无法保存章节")
+
+
+@router.get("/{novel_id}/chapters/history", response_model=ChapterHistoryList)
+def get_chapter_history(
+    novel_id: str,
+    request: Request,
+    path: str = Query(min_length=1, max_length=300),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """列出某章保存过的历史版本（新的在前）。"""
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        return list_chapter_history(_folder(request, current_user, novel), path)
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    raise HTTPException(status_code=500, detail="无法读取章节历史")
+
+
+@router.get("/{novel_id}/chapters/history/{version_id}", response_model=ChapterVersionDetail)
+def get_chapter_history_version(
+    novel_id: str,
+    version_id: str,
+    request: Request,
+    path: str = Query(min_length=1, max_length=300),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """读取某个历史版本的正文，用于预览。"""
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        return read_chapter_history(_folder(request, current_user, novel), path, version_id)
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    raise HTTPException(status_code=500, detail="无法读取历史版本")
+
+
+@router.post("/{novel_id}/chapters/history/{version_id}/restore", response_model=ChapterRestoreResponse)
+def restore_chapter_history_version(
+    novel_id: str,
+    version_id: str,
+    payload: ChapterRestoreRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """把章节恢复到某个历史版本；恢复前会把当前内容也存入历史。"""
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        return restore_chapter_history(
+            _folder(request, current_user, novel),
+            payload.path,
+            version_id,
+            payload.base_mtime,
+        )
+    except ChapterConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message) from None
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    raise HTTPException(status_code=500, detail="无法恢复章节版本")
 
 
 @router.post("/{novel_id}/chapters/next", response_model=ChapterContinueResponse, status_code=status.HTTP_202_ACCEPTED)

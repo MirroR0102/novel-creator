@@ -210,3 +210,14 @@
 - 接口：`PUT /api/novels/{novel_id}/chapters/content`，body `{path, content, base_mtime?}`，返回 `{chapter, count, total_words, target_words}`；冲突（文件已更新 / 写作智能体生成中）返回 409，参数或路径问题 400，未登录 401，非本人小说 404。`schemas.py` 新增 `ChapterContentUpdate`（content 最大 2,000,000 字符）、`ChapterSaveResponse`，`ChapterItem` 增加 `mtime`。
 - 前端：章节阅读页新增「编辑」按钮（正文读取成功后才可点）；进入编辑态后页面显示文本编辑区（`state.chapterEditing/chapterDraft/chapterOriginal/chapterMtime`）、实时字数、取消与保存按钮；保存调用新接口，成功后回到阅读页并用 toast 提示「已保存，共 X 字」；409 等错误显示在编辑区下方且保留草稿不丢失；未保存时返回/取消/切换小说/切换视图/退出登录前 `confirm` 确认，关闭标签页由 `beforeunload` 提示。`app.css` 增加 `.chapter-editor`、`.chapter-editor-meta`、`.toast` 样式；`sw.js` 缓存 v13 → v14。
 - 测试：新增 `tests/test_part6_chapter_edit.py`（保存后文件/字数/标题/总字数/改动记录更新、标题随首行变化、无改动保存不触碰文件、mtime 过期 409、写作智能体运行中 409、不存在/目录.md/共享资料/子目录/路径穿越 400、超过 2MB 400、未登录与越权、前端冒烟）；真实 uvicorn 冒烟：写章节 → 读 mtime → 保存成功字数 10→19 → 用旧 mtime 再存返回 409；`node --check app.js` 语法通过；全套 pytest 135 passed。
+
+### 第七部分：章节历史版本 + 居中确认弹窗 — 已完成（本地，待提交部署）
+
+- 新增 `chapter_history.py`：历史目录 `章节/.历史/<章节名>-<sha1前8位>/`，版本文件名为 `<YYYYMMDD-HHMMSS-微秒>-<来源>.md`，来源 `manual/agent/restore/import`（页面显示 手动编辑/智能体写入/恢复版本/导入）；`snapshot_chapter` 在覆盖前保存当前内容（内容与最新历史相同则跳过），每章只保留最近 10 个版本（`MAX_VERSIONS`），单章超过 2MB 不存历史；`list_history` / `get_history_version` 只接受 `章节/*.md`（拒绝 `目录.md`、子目录、共享资料、路径穿越）；`atomic_write_text` 供章节与历史共用。
+- 写入钩子：`workspace.write_shared_file` 覆盖已有章节文件前自动快照（来源按 actor 映射：用户→manual、导入→import、其余→agent），快照失败只记日志不阻断保存；`chapters.save_chapter_content` 手动保存前存 manual；新增 `restore_chapter_history` 恢复前把当前内容存为 restore、原子写回、写改动记录；`chapters.list_chapter_history` / `read_chapter_history` 转为 WorkspaceError。
+- 接口：`GET /api/novels/{id}/chapters/history?path=...`（版本列表，新→旧）、`GET /api/novels/{id}/chapters/history/{version_id}?path=...`（含正文预览）、`POST /api/novels/{id}/chapters/history/{version_id}/restore`（body `{path, base_mtime?}`；写作智能体运行中或 mtime 变化返回 409）；`schemas.py` 新增 `ChapterVersionItem`、`ChapterHistoryList`、`ChapterVersionDetail`、`ChapterRestoreRequest`、`ChapterRestoreResponse`。
+- 前端：章节阅读页新增「历史」按钮，历史页列出时间/来源/字数/标题，支持「预览」与「恢复此版本」；恢复需连续两次居中确认（第一次说明将恢复的版本、第二次警告会覆盖当前正文），成功后回到阅读页并 toast；失败（如 409）在历史页显示错误且保留列表。新增通用 `confirmDialog` 居中弹窗（基于 `.modal-mask` grid 居中，支持 Esc/点击遮罩取消、Enter 确认、危险按钮样式 `.btn.danger`），替换全部 `window.confirm`（删除小说、放弃未保存修改），`confirmDiscardChapterEdit` 改为 async，相关调用点全部 await。
+- 样式：`app.css` 增加 `.history-list/.history-item/.history-preview/.confirm-card/.confirm-message/.confirm-actions/.btn.danger`；`sw.js` 缓存 v14 → v15，测试断言同步。
+- 测试：新增 `tests/test_part7_chapter_history.py`（智能体写入与手动保存各存旧版、相同内容不重复存、最多保留 10 版、恢复写回旧版且先存当前、重复恢复不新增、mtime 过期 409、写作智能体运行中 409、非法路径/未知版本/未登录/越权、非章节文件不产生历史、前端含历史与居中弹窗且无 window.confirm、缓存 v15）；`test_delete_novel.py` 断言改为 `confirmDialog`；真实 uvicorn 冒烟通过；全套 pytest 147 passed。
+- 说明：历史只存“写入前的旧内容”，最新内容在章节文件中；按顺序写入时三方内容都会留存（历史 + 当前文件）。写入路径尚无文件级互斥锁，极端并发下仍可能丢中间版本（已在回复中向用户说明）。
+

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 from datetime import datetime
 from pathlib import Path
 
+from novel_assistant.chapter_history import snapshot_chapter, source_for_actor
 from novel_assistant.graph_files import render_graph_file
 from novel_assistant.prompts import BUILTIN_AGENTS, main_agent_record
 from novel_assistant.storage import ensure_novel_dir, novel_dir
@@ -14,6 +16,8 @@ CHAPTER_DIR = "章节"
 GRAPH_DIR = "graphs"
 CHANGELOG_FILE = "改动记录.md"
 REGISTRY_FILE = "登记表.json"
+
+logger = logging.getLogger(__name__)
 
 
 def deleted_marker(folder: Path) -> Path:
@@ -173,6 +177,16 @@ def write_shared_file(folder: Path, relative: str, content: str, actor: str, sum
         raise WorkspaceError("改动记录和登记表不能通过该接口直接覆盖")
     path = folder / safe
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file():
+        try:
+            previous = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            previous = None
+        if previous is not None and previous != content:
+            try:
+                snapshot_chapter(folder, safe.as_posix(), source_for_actor(actor))
+            except Exception:
+                logger.warning("保存章节历史版本失败：%s", safe.as_posix(), exc_info=True)
     path.write_text(content, encoding="utf-8")
     append_changelog(folder, actor.strip() or "未知", summary.strip() or f"更新了 {safe.as_posix()}")
     return path.read_text(encoding="utf-8")
