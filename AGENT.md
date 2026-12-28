@@ -196,11 +196,10 @@
 - 测试：新增 `tests/test_part4_chapters.py`（字数统计、章节号解析、空小说、排序/标题/字数/排除目录、目标字数校验与持久化、续写下一章写入 `章节/第2章.md`、忙碌时 409、登录与归属、前端冒烟）；`fake_llm_server.py` 的分章节写作回复改为从用户话里解析 `第N章`。全套 pytest 114 passed；真实 uvicorn 冒烟：设置目标、续写返回 202、SSE 收到 snapshot/delta/done、章节列表与字数正确。
 - 说明：章节写作仍由模型通过 `writes` 写 `章节/某章.md` 完成；若模型不按要求的文件名写，章节列表会按实际文件显示，下次「续写第 N 章」按已解析的最大章节号 +1。
 
-### 第五部分：证书续期失败告警 — 已完成（本地，待提交部署）
+### 第五部分：证书续期失败告警 — 仅服务器日志（本地已更新，待提交部署）
 
-- 新增 `cert_status.py`：`evaluate_cert_expiry`（剩余 >2 天 ok、≤2 天 warning、≤1 天 critical、≤0 expired）、`fetch_certificate_not_after`（连接 `CERT_CHECK_HOST:CERT_CHECK_PORT` 默认 `127.0.0.1:443`，忽略校验读取服务端证书到期时间）、`get_certificate_status`（读取失败返回 unavailable，不抛错）、`format_alert_message`、`send_alert_webhook`（钉钉/企业微信群机器人文本格式 `{"msgtype":"text","text":{"content":...}}`，失败只记日志）、`CertWatcher` 后台线程（每 6 小时检查；warning/critical/expired 时写 `logger.warning` 并在配置了 webhook 时推送；同一证书同一状态只告警一次；恢复后重置）。
-- 配置：`config.py` 新增 `cert_check_host`、`cert_check_port`、`cert_alert_webhook`（默认空，不推送）。`main.py` 仅在 `APP_ENV=production` 时启动 `CertWatcher`（本地开发与测试不启动线程）。
-- 接口：`GET /api/system/certificate`（公开只读，返回 status / days_remaining / not_after / checked_at，不暴露敏感信息），由 `routers/health.py` 提供。
-- 前端：`index.html` 顶部新增 `#cert-alert` 横幅容器；`body` 改为纵向 flex 布局，横幅占文档流不遮挡页面；`app.js` 新增 `checkCertAlert()`（`boot()` 时调用，只在 warning/critical/expired 时显示黄色/红色提醒条，文案含剩余天数与到期时间，关闭后本次会话不再弹出）；`app.css` 新增 `.cert-alert` 样式；`sw.js` 缓存 v11 → v12。
-- 文档：`deploy/部署说明.md` 5.2 节补充告警说明（页面横幅 / 服务器日志 / 可选 webhook 配置示例与排查命令）；`deploy/env.production.example`、`.env.example` 增加 `CERT_ALERT_WEBHOOK`；`README.md` 补充说明。
-- 测试：新增 `tests/test_part5_cert_alert.py`（阈值判定、文案、无 HTTPS 返回 unavailable、本地自签证书 TLS 握手读取到期时间与 warning 判定、接口返回、watcher 只告警一次并调用 webhook、webhook 载荷、前端横幅冒烟）；4 处缓存版本断言同步 v12。
+- 新增 `cert_status.py`：`evaluate_cert_expiry`（剩余 >2 天 ok、≤2 天 warning、≤1 天 critical、≤0 expired）、`fetch_certificate_not_after`（连接 `CERT_CHECK_HOST:CERT_CHECK_PORT` 默认 `127.0.0.1:443`，忽略校验读取服务端证书到期时间）、`get_certificate_status`（读取失败返回 unavailable，不抛错）、`format_alert_message`、`CertWatcher` 后台线程（每 6 小时检查；warning/critical/expired 时 `logger.warning` 写服务器日志；同一证书同一状态只记一次；恢复后重置）。
+- 配置：`config.py` 新增 `cert_check_host`、`cert_check_port`；`main.py` 仅在 `APP_ENV=production` 时启动 `CertWatcher`（本地开发与测试不启动线程）。
+- 范围：按用户要求告警只保留服务器日志一种——不提供状态接口、不在网页显示横幅、不推送 webhook。`journalctl -u novel-assistant | grep 'HTTPS 证书'` 查看。
+- 文档：`deploy/部署说明.md` 5.2 节补充告警与排查命令；`README.md`、`T6` 文档同步。
+- 测试：`tests/test_part5_cert_alert.py`（阈值判定、文案、无 HTTPS 返回 unavailable、本地自签证书 TLS 握手读取到期时间与 warning 判定、watcher 同一状态只记一次日志、正常/不可用时不告警、确认页面与接口不暴露证书信息）；缓存版本断言 v12 → v13。

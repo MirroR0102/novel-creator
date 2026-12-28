@@ -21,7 +21,6 @@ class Settings(BaseSettings):
     port: int = 8000
     cert_check_host: str = "127.0.0.1"
     cert_check_port: int = 443
-    cert_alert_webhook: str = ""
 
     def is_production(self) -> bool:
         return self.app_env.strip().lower() == "production"

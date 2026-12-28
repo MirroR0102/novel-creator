@@ -43,12 +43,8 @@ def create_app() -> FastAPI:
     app.state.stream_broker = StreamBroker()
 
     if settings.is_production():
-        # 生产环境每 6 小时检查一次 HTTPS 证书，续期失败（剩余不足 2 天）时写告警日志并推送 webhook。
-        watcher = CertWatcher(
-            settings.cert_check_host,
-            settings.cert_check_port,
-            settings.cert_alert_webhook,
-        )
+        # 生产环境每 6 小时检查一次 HTTPS 证书，续期失败（剩余不足 2 天）时写告警日志。
+        watcher = CertWatcher(settings.cert_check_host, settings.cert_check_port)
         watcher.start()
         app.state.cert_watcher = watcher
 

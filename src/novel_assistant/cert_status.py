@@ -2,7 +2,7 @@
 
 服务器使用 Let's Encrypt 短期 IP 证书（约 6 天有效），由 certbot timer 自动续期。
 这里通过本机 TLS 握手读取 nginx 正在使用的证书，计算剩余有效期；剩余不足时
-写告警日志，并在配置了 CERT_ALERT_WEBHOOK 时推送消息（钉钉/企业微信群机器人格式）。
+只写服务器日志（journalctl -u novel-assistant），不在页面展示、不对外推送。
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ import ssl
 import threading
 from datetime import datetime, timedelta, timezone
 
-import httpx
 from cryptography import x509
 
 logger = logging.getLogger("novel_assistant.cert_status")
@@ -86,49 +85,30 @@ def get_certificate_status(
 
 
 def format_alert_message(status: dict) -> str:
-    """把证书状态转成告警文案。"""
+    """把证书状态转成告警日志文案。"""
     state = status.get("status")
     not_after = status.get("not_after") or "未知时间"
     days = status.get("days_remaining")
     if state == "expired":
-        return f"【小说生成助手】HTTPS 证书已过期（{not_after}），请立即检查服务器证书续期。"
+        return f"HTTPS 证书已过期（{not_after}），请立即检查服务器证书续期。"
     days_text = f"{days:.1f}" if isinstance(days, (int, float)) else "未知"
     if state == "critical":
-        return f"【小说生成助手】HTTPS 证书将在约 {days_text} 天后到期（{not_after}），请立即检查服务器 certbot 续期日志。"
-    return f"【小说生成助手】HTTPS 证书将在约 {days_text} 天后到期（{not_after}），自动续期可能没有成功，请检查服务器 certbot 续期日志。"
-
-
-def send_alert_webhook(url: str, message: str, timeout: float = 5.0) -> bool:
-    """向钉钉/企业微信群机器人发送文本消息，失败只记日志不抛出。"""
-    url = (url or "").strip()
-    if not url:
-        return False
-    payload = {"msgtype": "text", "text": {"content": message}}
-    try:
-        response = httpx.post(url, json=payload, timeout=timeout)
-        if response.status_code >= 400:
-            logger.warning("证书告警 webhook 返回 %s", response.status_code)
-            return False
-        return True
-    except Exception as exc:  # pragma: no cover - 网络异常路径
-        logger.warning("证书告警 webhook 发送失败：%s", exc)
-        return False
+        return f"HTTPS 证书将在约 {days_text} 天后到期（{not_after}），请立即检查服务器 certbot 续期日志。"
+    return f"HTTPS 证书将在约 {days_text} 天后到期（{not_after}），自动续期可能没有成功，请检查服务器 certbot 续期日志。"
 
 
 class CertWatcher(threading.Thread):
-    """后台线程：定时检查证书，到期前告警，状态变化时只提醒一次。"""
+    """后台线程：定时检查证书，到期前写告警日志，同一状态只记一次。"""
 
     def __init__(
         self,
         host: str,
         port: int,
-        webhook_url: str = "",
         interval: float = CHECK_INTERVAL_SECONDS,
     ) -> None:
         super().__init__(daemon=True, name="cert-watcher")
         self.host = host
         self.port = port
-        self.webhook_url = webhook_url
         self.interval = interval
         self.stop_event = threading.Event()
         self.last_alert_key = ""
@@ -150,10 +130,7 @@ class CertWatcher(threading.Thread):
         key = f"{state}:{status.get('not_after')}"
         if key == self.last_alert_key:
             return status
-        message = format_alert_message(status)
-        logger.warning(message)
-        if self.webhook_url:
-            send_alert_webhook(self.webhook_url, message)
+        logger.warning(format_alert_message(status))
         self.last_alert_key = key
         return status
 

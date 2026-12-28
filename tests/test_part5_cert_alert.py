@@ -1,10 +1,10 @@
+import logging
 import socket
 import ssl
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -15,14 +15,9 @@ from novel_assistant.cert_status import (
     evaluate_cert_expiry,
     format_alert_message,
     get_certificate_status,
-    send_alert_webhook,
 )
 
 WEB = Path(__file__).resolve().parents[1] / "src" / "novel_assistant" / "web"
-
-
-def _utc(days: float) -> datetime:
-    return datetime.now(timezone.utc) + timedelta(days=days)
 
 
 def test_evaluate_cert_expiry_thresholds():
@@ -128,67 +123,47 @@ def test_get_certificate_status_warns_for_nearly_expired_certificate(tmp_path: P
     assert status["status"] == "warning"
 
 
-def test_certificate_api_reports_status(client, monkeypatch):
-    from novel_assistant.routers import health as health_router
-
-    now = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc)
-    fake = evaluate_cert_expiry(now + timedelta(days=1, hours=12), now)
-    monkeypatch.setattr(health_router, "get_certificate_status", lambda host, port: fake)
-    response = client.get("/api/system/certificate")
-    assert response.status_code == 200
-    body = response.json()
-    assert body["status"] == "warning"
-    assert body["days_remaining"] == 1.5
-    assert body["not_after"]
-
-
-def test_certificate_api_returns_unavailable_when_no_https(client):
-    client.app.state.settings.cert_check_port = 1
-    response = client.get("/api/system/certificate")
-    assert response.status_code == 200
-    assert response.json()["status"] == "unavailable"
-
-
-def test_cert_watcher_alerts_once_and_calls_webhook(monkeypatch):
+def test_cert_watcher_logs_alert_once(monkeypatch, caplog):
     from novel_assistant import cert_status
 
     now = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc)
     status = evaluate_cert_expiry(now + timedelta(days=1, hours=12), now)
     monkeypatch.setattr(cert_status, "get_certificate_status", lambda host, port: status)
-    sent: list[tuple[str, str]] = []
-    monkeypatch.setattr(cert_status, "send_alert_webhook", lambda url, message: sent.append((url, message)) or True)
 
-    watcher = CertWatcher("127.0.0.1", 443, "https://example.test/hook", interval=3600)
-    watcher.check_once()
-    watcher.check_once()
-    assert len(sent) == 1
-    assert sent[0][0] == "https://example.test/hook"
-    assert "HTTPS 证书" in sent[0][1]
-
-
-def test_send_alert_webhook_posts_text_payload(monkeypatch):
-    captured: dict = {}
-
-    class FakeResponse:
-        status_code = 200
-
-    def fake_post(url, json=None, timeout=None):
-        captured["url"] = url
-        captured["json"] = json
-        return FakeResponse()
-
-    monkeypatch.setattr("novel_assistant.cert_status.httpx.post", fake_post)
-    assert send_alert_webhook("https://example.test/hook", "证书快到期") is True
-    assert captured["url"] == "https://example.test/hook"
-    assert captured["json"] == {"msgtype": "text", "text": {"content": "证书快到期"}}
-    assert send_alert_webhook("", "证书快到期") is False
+    watcher = CertWatcher("127.0.0.1", 443, interval=3600)
+    with caplog.at_level(logging.WARNING, logger="novel_assistant.cert_status"):
+        watcher.check_once()
+        watcher.check_once()
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 1
+    assert "HTTPS 证书" in messages[0]
+    assert "1.5 天" in messages[0]
 
 
-def test_frontend_has_certificate_alert_banner():
+def test_cert_watcher_stays_quiet_when_ok_or_unavailable(monkeypatch, caplog):
+    from novel_assistant import cert_status
+
+    now = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc)
+    ok = evaluate_cert_expiry(now + timedelta(days=5), now)
+    monkeypatch.setattr(cert_status, "get_certificate_status", lambda host, port: ok)
+    watcher = CertWatcher("127.0.0.1", 443, interval=3600)
+    with caplog.at_level(logging.WARNING, logger="novel_assistant.cert_status"):
+        watcher.check_once()
+        monkeypatch.setattr(
+            cert_status,
+            "get_certificate_status",
+            lambda host, port: {"status": "unavailable", "days_remaining": None, "not_after": None},
+        )
+        watcher.check_once()
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+def test_certificate_alert_is_not_exposed_to_web(client):
+    assert client.get("/api/system/certificate").status_code == 404
     html = (WEB / "index.html").read_text(encoding="utf-8")
     script = (WEB / "app.js").read_text(encoding="utf-8")
     styles = (WEB / "app.css").read_text(encoding="utf-8")
-    assert 'id="cert-alert"' in html
-    assert "/api/system/certificate" in script
-    assert "checkCertAlert" in script
-    assert ".cert-alert" in styles
+    assert "cert-alert" not in html
+    assert "/api/system/certificate" not in script
+    assert "checkCertAlert" not in script
+    assert ".cert-alert" not in styles
