@@ -129,6 +129,8 @@ class LlmSettingsUpdate(BaseModel):
     api_key: str | None = Field(default=None, max_length=500)
     base_url: str | None = Field(default=None, max_length=500)
     model: str = Field(min_length=1, max_length=200)
+    # 可选：auto / 32k / 64k / 128k / 256k，不传时沿用已保存的值或 auto。
+    context_tier: str | None = Field(default=None, max_length=16)
 
     @field_validator("provider")
     @classmethod
@@ -140,6 +142,16 @@ class LlmSettingsUpdate(BaseModel):
     def _validate_model(cls, value: str) -> str:
         return _require_text(value, "模型")
 
+    @field_validator("context_tier")
+    @classmethod
+    def _validate_context_tier(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if cleaned not in {"auto", "32k", "64k", "128k", "256k"}:
+            raise ValueError("上下文长度只支持 auto、32k、64k、128k、256k")
+        return cleaned
+
 
 class LlmSettingsPublic(BaseModel):
     configured: bool
@@ -147,6 +159,7 @@ class LlmSettingsPublic(BaseModel):
     base_url: str | None = None
     model: str | None = None
     api_key_masked: str | None = None
+    context_tier: str = "auto"
 
 
 class ChatRequest(BaseModel):

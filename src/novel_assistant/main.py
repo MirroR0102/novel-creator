@@ -8,7 +8,7 @@ from novel_assistant.config import Settings
 from novel_assistant.cert_status import CertWatcher
 from novel_assistant.conversations import interrupt_unfinished_runs
 from novel_assistant.crypto import derive_fernet, load_or_create_encryption_key
-from novel_assistant.database import Base, make_engine, make_session_factory, session_dependency
+from novel_assistant.database import Base, ensure_schema, make_engine, make_session_factory, session_dependency
 from novel_assistant.routers import auth, health, llm, novels
 from novel_assistant.rate_limit import LoginRateLimiter
 from novel_assistant.storage import ensure_data_layout, load_or_create_jwt_secret
@@ -31,6 +31,7 @@ def create_app() -> FastAPI:
 
     engine = make_engine(data_dir / "app.db")
     Base.metadata.create_all(engine)
+    ensure_schema(engine)
     session_factory = make_session_factory(engine)
 
     app = FastAPI(title="小说生成助手", version="0.1.0")

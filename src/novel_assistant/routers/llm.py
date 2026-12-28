@@ -34,6 +34,7 @@ def _settings_public(row: LlmSettings | None) -> LlmSettingsPublic:
         base_url=row.base_url,
         model=row.model,
         api_key_masked=mask_api_key(row.api_key_suffix),
+        context_tier=getattr(row, "context_tier", "auto") or "auto",
     )
 
 
@@ -138,6 +139,7 @@ def save_settings(
             model=model,
             api_key_encrypted=encrypted,
             api_key_suffix=suffix,
+            context_tier=payload.context_tier or "auto",
         )
         db.add(saved)
     else:
@@ -146,6 +148,8 @@ def save_settings(
         saved.model = model
         saved.api_key_encrypted = encrypted
         saved.api_key_suffix = suffix
+        if payload.context_tier is not None:
+            saved.context_tier = payload.context_tier
         saved.updated_at = utcnow()
     db.commit()
     db.refresh(saved)

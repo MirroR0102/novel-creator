@@ -2132,6 +2132,14 @@ async function renderSettings(body) {
         <span class="hint-text muted" id="models-source">模型列表来源：获取后显示</span>
       </div>
       <label>模型<select id="model"></select></label>
+      <label>上下文长度<select id="context-tier">
+        <option value="auto" ${(current.context_tier || "auto") === "auto" ? "selected" : ""}>自动（按模型判断）</option>
+        <option value="32k" ${current.context_tier === "32k" ? "selected" : ""}>32K</option>
+        <option value="64k" ${current.context_tier === "64k" ? "selected" : ""}>64K</option>
+        <option value="128k" ${current.context_tier === "128k" ? "selected" : ""}>128K</option>
+        <option value="256k" ${current.context_tier === "256k" ? "selected" : ""}>256K</option>
+      </select></label>
+      <p class="set-note">决定每次对话能带多少共享资料和历史记录：选自动时按模型名推断，本地模型或网关识别不准时请手动选择。</p>
       <div class="btn-row">
         <button class="btn" id="save-settings" type="button">测试并保存</button>
       </div>
@@ -2226,7 +2234,10 @@ function settingsPayload(card, includeModel) {
     const baseUrl = card.querySelector("#base-url").value.trim();
     if (baseUrl) payload.base_url = baseUrl;
   }
-  if (includeModel) payload.model = card.querySelector("#model").value;
+  if (includeModel) {
+    payload.model = card.querySelector("#model").value;
+    payload.context_tier = card.querySelector("#context-tier").value;
+  }
   return payload;
 }
 

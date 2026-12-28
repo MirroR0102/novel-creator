@@ -32,6 +32,18 @@ def make_engine(db_path: Path):
     return engine
 
 
+def ensure_schema(engine) -> None:
+    """轻量兼容旧库：create_all 只建新表，不会给已有表补列。"""
+    with engine.begin() as conn:
+        columns = {
+            row[1] for row in conn.exec_driver_sql("PRAGMA table_info(llm_settings)").fetchall()
+        }
+        if columns and "context_tier" not in columns:
+            conn.exec_driver_sql(
+                "ALTER TABLE llm_settings ADD COLUMN context_tier VARCHAR(16) NOT NULL DEFAULT 'auto'"
+            )
+
+
 def make_session_factory(engine) -> sessionmaker[Session]:
     return sessionmaker(bind=engine, autoflush=False, autocommit=False)
 

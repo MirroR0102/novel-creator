@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
-from novel_assistant import memory
+from novel_assistant import context_budget, memory
 from novel_assistant.conversations import append_history, begin_turn, save_status
 from novel_assistant.graph_files import render_graph_file
 from novel_assistant.llm_client import LlmError, complete_for_user, ensure_llm_ready
@@ -68,22 +68,55 @@ def parse_json_object(text: str) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
-def _history_block(folder: Path, agent_id: str, turn_id: str | None) -> str:
+def _history_block(
+    folder: Path,
+    agent_id: str,
+    turn_id: str | None,
+    budget: int | None = None,
+) -> str:
     """读取某智能体的对话记忆；失败时退回空串，不能因此中断本轮生成。"""
     try:
-        return memory.build_history_block(folder, agent_id, exclude_turn_id=turn_id)
+        return memory.build_history_block(
+            folder,
+            agent_id,
+            exclude_turn_id=turn_id,
+            budget=budget,
+        )
     except Exception:  # noqa: BLE001
         logger.warning("读取对话记忆失败：%s", agent_id, exc_info=True)
         return ""
 
 
-def _refresh_memory(folder: Path, agent_id: str, db: Session, fernet, user_id: str) -> None:
+def _context_plan(folder: Path, reader: str, db: Session | None, user_id: str) -> tuple[str, int]:
+    """按用户模型窗口算预算：先给共享资料设上限，再把用剩的预算留给历史对话。"""
+    total = context_budget.user_total_budget(db, user_id)
+    context = _shared_context(folder, reader, max_chars=context_budget.shared_budget(total))
+    history = context_budget.history_budget(total, len(context))
+    return context, history
+
+
+def _history_budget_for(folder: Path, reader: str, db: Session | None, user_id: str) -> int:
+    total = context_budget.user_total_budget(db, user_id)
+    context = _shared_context(folder, reader, max_chars=context_budget.shared_budget(total))
+    return context_budget.history_budget(total, len(context))
+
+
+def _refresh_memory(
+    folder: Path,
+    agent_id: str,
+    reader: str,
+    db: Session,
+    fernet,
+    user_id: str,
+) -> None:
     """把滑出最近窗口的旧对话并入滚动摘要；失败只记日志。"""
     try:
+        budget = _history_budget_for(folder, reader, db, user_id)
         memory.refresh_summary(
             folder,
             agent_id,
             complete=lambda messages: complete_for_user(db, fernet, user_id, messages),
+            budget=budget,
         )
     except Exception:  # noqa: BLE001
         logger.debug("刷新对话摘要失败：%s", agent_id, exc_info=True)
@@ -102,26 +135,37 @@ def _tail_clip(text: str, limit: int) -> str:
     return head + note + text[-budget:]
 
 
-def _shared_context(folder: Path, reader: str) -> str:
+def _shared_context(
+    folder: Path,
+    reader: str,
+    *,
+    max_chars: int = SHARED_CONTEXT_MAX_CHARS,
+) -> str:
+    max_chars = max(1000, int(max_chars))
+    # 小窗口模型下各部分上限跟着总预算按比例收紧，避免固定模块先把预算吃穿。
+    registry_cap = min(SHARED_REGISTRY_MAX_CHARS, max(300, max_chars * 12 // 100))
+    doc_cap = min(SHARED_DOC_MAX_CHARS, max(500, max_chars * 20 // 100))
+    catalog_cap = min(SHARED_CATALOG_MAX_CHARS, max(200, max_chars * 8 // 100))
+    changelog_cap = min(SHARED_CHANGELOG_CHARS, max(200, max_chars * 8 // 100))
     shared = read_for_agent(folder, reader)
     parts: list[str] = [f"当前阅读者：{reader}"]
     registry_text = json.dumps(shared["registry"], ensure_ascii=False, indent=2)
-    parts.append("【登记表】\n" + memory.clip_text(registry_text, SHARED_REGISTRY_MAX_CHARS))
+    parts.append("【登记表】\n" + memory.clip_text(registry_text, registry_cap))
     files = shared["files"]
     for name in ("大纲.md", "人物设定.md", "世界观.md"):
         content = files.get(name)
         if content is None:
             continue
-        parts.append(f"【{name}】\n" + memory.clip_text(content, SHARED_DOC_MAX_CHARS))
+        parts.append(f"【{name}】\n" + memory.clip_text(content, doc_cap))
     catalog_name = f"{CHAPTER_DIR}/目录.md"
     catalog = files.get(catalog_name)
     if catalog is not None:
-        parts.append(f"【{catalog_name}】\n" + memory.clip_text(catalog, SHARED_CATALOG_MAX_CHARS))
+        parts.append(f"【{catalog_name}】\n" + memory.clip_text(catalog, catalog_cap))
     changelog = files.get(CHANGELOG_FILE)
     if changelog is not None:
-        parts.append(f"【{CHANGELOG_FILE}】\n" + _tail_clip(changelog, SHARED_CHANGELOG_CHARS))
+        parts.append(f"【{CHANGELOG_FILE}】\n" + _tail_clip(changelog, changelog_cap))
     used = sum(len(part) + 2 for part in parts)
-    remaining = max(0, SHARED_CONTEXT_MAX_CHARS - used)
+    remaining = max(0, max_chars - used)
     chapters = sorted(
         (name for name in files if name.startswith(f"{CHAPTER_DIR}/") and name != catalog_name),
         reverse=True,
@@ -193,8 +237,8 @@ def run_sub_agent(
 ) -> dict[str, Any]:
     if on_progress is not None:
         on_progress(f"正在调用「{agent['name']}」")
-    context = _shared_context(folder, agent["name"])
-    history = _history_block(folder, agent["id"], turn_id)
+    context, history_budget = _context_plan(folder, agent["name"], db, user_id)
+    history = _history_block(folder, agent["id"], turn_id, history_budget)
     history_section = f"之前的对话：\n{history}\n\n" if history else ""
 
     def handler(state: dict[str, Any]) -> dict[str, Any]:
@@ -298,8 +342,8 @@ def run_main_agent(
 ) -> dict[str, Any]:
     registry = load_registry(folder)
     main = registry["main"]
-    context = _shared_context(folder, main["name"])
-    history = _history_block(folder, "main", turn_id)
+    context, history_budget = _context_plan(folder, main["name"], db, user_id)
+    history = _history_block(folder, "main", turn_id, history_budget)
     history_section = f"之前的对话：\n{history}\n\n" if history else ""
     invoked: list[str] = []
     sub_results: list[dict[str, Any]] = []
@@ -328,7 +372,14 @@ def run_main_agent(
                 _finish_delegated_turn(folder, agent_id, sub_turn, error=exc)
                 raise
             _finish_delegated_turn(folder, agent_id, sub_turn, reply=str(result.get("reply") or ""))
-            _refresh_memory(folder, agent_id, db, fernet, user_id)
+            _refresh_memory(
+                folder,
+                agent_id,
+                str(agent.get("name") or agent_id),
+                db,
+                fernet,
+                user_id,
+            )
             invoked.append(agent_id)
             sub_results.append(result)
             # 每个子智能体完成后立刻写入主对话，页面轮询时能先看到中间回复。
@@ -546,7 +597,7 @@ def execute_chat_turn(
     result["turn_id"] = turn_id
     emit({"type": "done", "turn_id": turn_id, "agent_id": agent_id, "reply": result["reply"]})
     # 回复已经推给页面，这里再更新滚动摘要；多一次调用只发生在旧对话滑出最近窗口时。
-    _refresh_memory(folder, agent_id, db, fernet, user_id)
+    _refresh_memory(folder, agent_id, str(agent.get("name") or agent_id), db, fernet, user_id)
     return result
 
 

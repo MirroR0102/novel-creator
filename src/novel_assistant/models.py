@@ -48,6 +48,10 @@ class LlmSettings(Base):
     model: Mapped[str] = mapped_column(String(200), nullable=False)
     api_key_encrypted: Mapped[str] = mapped_column(String(1000), nullable=False)
     api_key_suffix: Mapped[str] = mapped_column(String(8), nullable=False)
+    # 上下文档位：auto 按模型名推断，其余为 32k/64k/128k/256k。
+    context_tier: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="auto", server_default="auto"
+    )
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
     owner: Mapped[User] = relationship(back_populates="llm_settings")

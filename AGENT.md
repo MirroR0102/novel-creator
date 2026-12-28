@@ -280,3 +280,13 @@
 - 注入点：`run_sub_agent` 回复、`_plan_agents` 调度、`run_main_agent` 汇总的用户消息里，历史以文本块放在共享资料之前（不改成多轮 role 消息，避免干扰子智能体「只输出 JSON」）；`execute_chat_turn` 在 `done` 事件之后刷新摘要，主智能体每调用完一个子智能体也刷新该子智能体的摘要；读取历史失败退化为空串，不中断生成。
 - 共享资料上限：`_shared_context` 总字数上限 `SHARED_CONTEXT_MAX_CHARS=30000`，优先级：当前阅读者 / 登记表（≤4000）/ 大纲·人物设定·世界观（各 ≤6000）/ 章节目录（≤3000）/ 改动记录（标题 + 最近条目 ≤2500）/ 章节正文按文件名从新到旧填满剩余预算；超长内容标「内容过长，已截断」「更早的条目已省略」，放不下的章节在末尾列出章节名。
 - 测试：新增 `tests/test_part12_memory.py` 11 项（空历史、最近窗口与当前轮排除、字数预算、智能体隔离与消息标记、摘要滚动 / 无新增不调用 / 失败降级 / 超长截断 / 损坏文件容忍、共享资料上限与优先级、子智能体与主智能体调用带上历史且不重复当前消息）；无前端改动，`sw.js` 版本保持 v23。
+
+### 第十四部分：动态上下文预算（模型档位 + 共享资料/历史自适应分配） — 已完成
+
+- 新增 `context_budget.py`：上下文档位 `auto/32k/64k/128k/256k`；`resolve_context_window` 手动档位优先，否则按模型名推断（带 `8k/32k/128k` 等尺寸后缀的按尺寸，`deepseek/gpt-4o/claude/qwen/kimi` 等按厂商常见窗口，识别不出用 64K 保守值）。
+- 总预算公式：`total_chars_budget = window × 0.7 − 输出预留(min(4000, max(1000, window×0.15))) − 1500 固定开销`，限制在 4000–80000 字。
+- 分配（A+B 合体）：共享资料最多 `shared_budget = clamp(total×0.75, 4000, 30000)`；`_shared_context(..., max_chars=)` 的登记表/三大设定/目录/改动记录上限也按总预算比例收紧，避免小窗口被固定模块吃穿；历史预算 `history_budget = total − 本次共享资料实际字数 − 500`，限制在 3000–16000 字，共享资料用得少时历史自动变多。
+- 动态轮数：`memory.build_history_block(..., budget=)` / `refresh_summary(..., budget=)` 用同一预算计算窗口，最近对话字数上限 = 预算减去摘要占用，轮数 = `clamp(字数 // 700, 4, 12)`；摘要归档边界与实际展示窗口使用同一套计算，`covered` 不会错位；不传 `budget` 时保留原 6 轮 / 5000 字默认，旧测试兼容。
+- 配置与迁移：`LlmSettings` 新增 `context_tier` 列（默认 `auto`），`database.ensure_schema` 启动时为旧库 `ALTER TABLE` 补列；`LlmSettingsUpdate.context_tier` 可选，不传保留原值，非法值 422；设置页新增「上下文长度」下拉与说明，保存时随模型一起提交。
+- `orchestrator`：新增 `_context_plan` / `_history_budget_for`，`run_sub_agent`、`run_main_agent`、`_refresh_memory` 均按用户保存的模型窗口取预算；`sw.js` 缓存 v23 → v24，6 个测试文件同步。
+- 测试：新增 `tests/test_part13_budget.py` 9 项（模型窗口推断与档位、总预算边界、历史上限随共享资料变化、动态窗口大小、摘要边界一致、共享资料自定义上限、旧库补列、设置 API 校验、前端下拉与提交）。

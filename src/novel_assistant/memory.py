@@ -17,10 +17,18 @@ from novel_assistant.conversations import _atomic_write, _read_json_with_retry, 
 
 logger = logging.getLogger(__name__)
 
-# 最近几轮对话原文直接带给模型；更早的压缩进摘要。
+# 默认窗口：最近 6 轮对话原文直接带给模型；更早的压缩进摘要。
+# 调用方传入 budget（字数预算）时改用动态窗口，见 _window_limits。
 RECENT_TURNS = 6
 RECENT_CHARS = 5000
 SUMMARY_CHARS = 1500
+# 动态窗口参数：按预算折算轮数，避免历史抢占共享资料或反过来。
+RECENT_CHARS_MAX = 16000
+MIN_RECENT_TURNS = 4
+MAX_RECENT_TURNS = 12
+AVG_TURN_CHARS = 700
+RECENT_LABEL = "【最近对话】\n"
+SUMMARY_LABEL = "【更早对话摘要】\n"
 # 生成一次摘要时最多读入多少字的旧对话，避免摘要调用本身超长。
 SUMMARY_INPUT_CHARS = 8000
 # 子智能体的中间回复在主对话历史里只保留开头，避免占满窗口。
@@ -105,12 +113,28 @@ def _format_message(item: dict) -> str:
     return ""
 
 
+def _window_limits(summary: str, budget: int | None) -> tuple[int, int]:
+    """返回 (最多保留轮数, 最近对话字数上限)。budget 为空时用固定默认值。"""
+    if not budget:
+        return RECENT_TURNS, RECENT_CHARS
+    summary_len = (len(SUMMARY_LABEL) + len(summary) + 2) if summary else 0
+    available = max(1000, int(budget) - summary_len - len(RECENT_LABEL) - 2)
+    recent_chars = min(RECENT_CHARS_MAX, available)
+    turns = max(MIN_RECENT_TURNS, min(MAX_RECENT_TURNS, recent_chars // AVG_TURN_CHARS))
+    return turns, recent_chars
+
+
 def _select_recent(
     messages: list[dict],
     start_index: int,
     exclude_turn_id: str | None = None,
+    *,
+    turns_limit: int | None = None,
+    chars_limit: int | None = None,
 ) -> list[tuple[int, str]]:
     """从 start_index 起从新到旧挑出最近几轮，返回 (原下标, 文本)，按时间正序。"""
+    max_turns = RECENT_TURNS if turns_limit is None else turns_limit
+    max_chars = RECENT_CHARS if chars_limit is None else chars_limit
     selected: list[tuple[int, str]] = []
     used = 0
     turns = 0
@@ -123,16 +147,16 @@ def _select_recent(
         text = _format_message(item)
         if not text:
             continue
-        if turns >= RECENT_TURNS:
+        if turns >= max_turns:
             # 凑满轮数后不再往前拿，保证窗口从某一轮的用户消息开始，不切进半轮。
             break
         is_user = item.get("role") == "user"
         cost = len(text) + 1
-        if used + cost > RECENT_CHARS:
+        if used + cost > max_chars:
             if selected:
                 break
             # 最新一条本身就超预算时截断保留，不让窗口变空。
-            text = clip_text(text, RECENT_CHARS)
+            text = clip_text(text, max_chars)
             cost = len(text) + 1
         selected.append((index, text))
         used += cost
@@ -142,8 +166,17 @@ def _select_recent(
     return selected
 
 
-def build_history_block(folder: Path, agent_id: str, exclude_turn_id: str | None = None) -> str:
-    """拼出注入模型提示词的对话记忆文本块；没有历史时返回空字符串。"""
+def build_history_block(
+    folder: Path,
+    agent_id: str,
+    exclude_turn_id: str | None = None,
+    *,
+    budget: int | None = None,
+) -> str:
+    """拼出注入模型提示词的对话记忆文本块；没有历史时返回空字符串。
+
+    budget 是这份文本块的字数预算（摘要 + 最近对话），不传时按默认窗口。
+    """
     messages = load_history(folder, agent_id)
     memory = _load_memory(folder, agent_id)
     covered = memory["covered"]
@@ -151,12 +184,19 @@ def build_history_block(folder: Path, agent_id: str, exclude_turn_id: str | None
         # 对话记录被清空或重写时，旧摘要失效。
         memory = {"summary": "", "covered": 0}
         covered = 0
-    selected = _select_recent(messages, covered, exclude_turn_id=exclude_turn_id)
+    turns, recent_chars = _window_limits(memory["summary"], budget)
+    selected = _select_recent(
+        messages,
+        covered,
+        exclude_turn_id=exclude_turn_id,
+        turns_limit=turns,
+        chars_limit=recent_chars,
+    )
     parts: list[str] = []
     if memory["summary"]:
-        parts.append("【更早对话摘要】\n" + memory["summary"])
+        parts.append(SUMMARY_LABEL + memory["summary"])
     if selected:
-        parts.append("【最近对话】\n" + "\n".join(text for _, text in selected))
+        parts.append(RECENT_LABEL + "\n".join(text for _, text in selected))
     return "\n\n".join(parts)
 
 
@@ -185,12 +225,15 @@ def refresh_summary(
     folder: Path,
     agent_id: str,
     complete: Callable[[list[dict[str, str]]], str],
+    *,
+    budget: int | None = None,
 ) -> bool:
     """把滑出最近窗口的旧对话并入滚动摘要。
 
     complete 接收 messages 列表返回模型回复文本。没有需要归档的旧对话时
     不调用模型，直接返回 False；摘要生成或写入失败同样返回 False，旧的
-    摘要保持不动，不影响当前这一轮。
+    摘要保持不动，不影响当前这一轮。budget 要与 build_history_block 用的一致，
+    否则归档边界和实际展示窗口会对不上。
     """
     with _lock_for(folder, agent_id):
         try:
@@ -200,7 +243,13 @@ def refresh_summary(
             if covered > len(messages):
                 memory = {"summary": "", "covered": 0}
                 covered = 0
-            recent = _select_recent(messages, 0)
+            turns, recent_chars = _window_limits(memory["summary"], budget)
+            recent = _select_recent(
+                messages,
+                0,
+                turns_limit=turns,
+                chars_limit=recent_chars,
+            )
             if not recent:
                 return False
             start = recent[0][0]
