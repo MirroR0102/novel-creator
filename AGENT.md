@@ -203,3 +203,10 @@
 - 范围：按用户要求告警只保留服务器日志一种——不提供状态接口、不在网页显示横幅、不推送 webhook。`journalctl -u novel-assistant | grep 'HTTPS 证书'` 查看。
 - 文档：`deploy/部署说明.md` 5.2 节补充告警与排查命令；`README.md`、`T6` 文档同步。
 - 测试：`tests/test_part5_cert_alert.py`（阈值判定、文案、无 HTTPS 返回 unavailable、本地自签证书 TLS 握手读取到期时间与 warning 判定、watcher 同一状态只记一次日志、正常/不可用时不告警、确认页面与接口不暴露证书信息）；缓存版本断言 v12 → v13。
+
+### 第六部分：章节在线编辑 — 已完成（本地，待提交部署）
+
+- 后端：`chapters.py` 新增 `ChapterConflictError`、`_chapter_item`（章节项增加 `mtime` 浮点修改时间，供乐观锁使用）、`_atomic_write_text`（临时文件 + `os.replace` 原子替换，Windows 被占用时短暂重试）、`save_chapter_content(folder, relative, content, base_mtime)`。校验：内容字符串、无 NUL、UTF-8 不超过 2MB；路径必须通过 `_safe_relative_path` 且是 `章节/*.md`（拒绝 `目录.md`、子目录、共享资料、路径穿越）；文件必须已存在（不能借编辑接口新建章节）；`load_status(folder, "chapters") == "running"` 时拒绝；`base_mtime` 与当前 `st_mtime` 不一致时拒绝；内容与原文相同则不写文件不记改动记录；写入后追加改动记录（`用户 | 手动编辑了 章节/xx.md`）。
+- 接口：`PUT /api/novels/{novel_id}/chapters/content`，body `{path, content, base_mtime?}`，返回 `{chapter, count, total_words, target_words}`；冲突（文件已更新 / 写作智能体生成中）返回 409，参数或路径问题 400，未登录 401，非本人小说 404。`schemas.py` 新增 `ChapterContentUpdate`（content 最大 2,000,000 字符）、`ChapterSaveResponse`，`ChapterItem` 增加 `mtime`。
+- 前端：章节阅读页新增「编辑」按钮（正文读取成功后才可点）；进入编辑态后页面显示文本编辑区（`state.chapterEditing/chapterDraft/chapterOriginal/chapterMtime`）、实时字数、取消与保存按钮；保存调用新接口，成功后回到阅读页并用 toast 提示「已保存，共 X 字」；409 等错误显示在编辑区下方且保留草稿不丢失；未保存时返回/取消/切换小说/切换视图/退出登录前 `confirm` 确认，关闭标签页由 `beforeunload` 提示。`app.css` 增加 `.chapter-editor`、`.chapter-editor-meta`、`.toast` 样式；`sw.js` 缓存 v13 → v14。
+- 测试：新增 `tests/test_part6_chapter_edit.py`（保存后文件/字数/标题/总字数/改动记录更新、标题随首行变化、无改动保存不触碰文件、mtime 过期 409、写作智能体运行中 409、不存在/目录.md/共享资料/子目录/路径穿越 400、超过 2MB 400、未登录与越权、前端冒烟）；真实 uvicorn 冒烟：写章节 → 读 mtime → 保存成功字数 10→19 → 用旧 mtime 再存返回 409；`node --check app.js` 语法通过；全套 pytest 135 passed。

@@ -243,3 +243,21 @@ label.btn { display: inline-flex; align-items: center; }
   .inline-label input { width: 140px; }
   .chapters-actions { align-items: flex-start; flex-direction: column; }
 }
+
+/* 章节在线编辑 */
+.chapter-editor { display: flex; flex-direction: column; gap: 10px; }
+.chapter-editor textarea { min-height: 58vh; font-family: inherit; font-size: 16px; line-height: 1.8; resize: vertical; }
+.chapter-editor-meta { display: flex; flex-flow: row wrap; gap: 6px 14px; font-size: 13px; }
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 28px;
+  transform: translateX(-50%);
+  background: #111111;
+  color: #ffffff;
+  padding: 10px 18px;
+  border-radius: 999px;
+  font-size: 14px;
+  box-shadow: 0 8px 24px rgba(17, 17, 17, 0.25);
+  z-index: 40;
+}

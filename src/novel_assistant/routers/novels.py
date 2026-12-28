@@ -11,7 +11,13 @@ from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from novel_assistant.chapters import list_chapters, next_chapter_prompt, save_chapter_settings
+from novel_assistant.chapters import (
+    ChapterConflictError,
+    list_chapters,
+    next_chapter_prompt,
+    save_chapter_content,
+    save_chapter_settings,
+)
 from novel_assistant.conversations import load_history, load_status
 from novel_assistant.deps import get_current_user, get_db
 from novel_assistant.export_files import build_docx, build_md, build_txt, decode_upload
@@ -20,8 +26,10 @@ from novel_assistant.models import Novel, User
 from novel_assistant.orchestrator import ChatBusyError, generate_agent_prompt, prepare_chat_turn, start_chat_turn_in_background
 from novel_assistant.stream_bus import stream_key
 from novel_assistant.schemas import (
+    ChapterContentUpdate,
     ChapterContinueResponse,
     ChapterListPublic,
+    ChapterSaveResponse,
     ChapterSettingsUpdate,
     ChatHistoryPublic,
     ChatRequest,
@@ -446,6 +454,30 @@ def update_chapter_settings(
     except WorkspaceError as exc:
         _raise_workspace(exc)
     raise HTTPException(status_code=500, detail="无法保存写作设置")
+
+
+@router.put("/{novel_id}/chapters/content", response_model=ChapterSaveResponse)
+def update_chapter_content(
+    novel_id: str,
+    payload: ChapterContentUpdate,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """手动编辑已有章节，写回原文件并返回更新后的章节信息。"""
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        return save_chapter_content(
+            _folder(request, current_user, novel),
+            payload.path,
+            payload.content,
+            payload.base_mtime,
+        )
+    except ChapterConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message) from None
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    raise HTTPException(status_code=500, detail="无法保存章节")
 
 
 @router.post("/{novel_id}/chapters/next", response_model=ChapterContinueResponse, status_code=status.HTTP_202_ACCEPTED)

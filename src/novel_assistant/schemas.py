@@ -134,6 +134,7 @@ class ChapterItem(BaseModel):
     number: int | None = None
     words: int
     updated_at: str
+    mtime: float = 0.0
 
 
 class ChapterListPublic(BaseModel):
@@ -153,3 +154,16 @@ class ChapterContinueResponse(ChatResponse):
     chapter: str
     filename: str
     message: str
+
+
+class ChapterContentUpdate(BaseModel):
+    path: str = Field(min_length=1, max_length=300)
+    content: str = Field(max_length=2_000_000)
+    base_mtime: float | None = None
+
+
+class ChapterSaveResponse(BaseModel):
+    chapter: ChapterItem
+    count: int
+    total_words: int
+    target_words: int = 0

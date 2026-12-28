@@ -8,6 +8,10 @@ const state = {
   agentId: "main",
   filePath: "大纲.md",
   chapterPath: "",
+  chapterEditing: false,
+  chapterDraft: "",
+  chapterOriginal: "",
+  chapterMtime: 0,
   view: "chat",
   settings: null,
   providers: [],
@@ -73,6 +77,11 @@ function setError(message) {
 }
 
 async function boot() {
+  window.addEventListener("beforeunload", (event) => {
+    if (!chapterEditDirty()) return;
+    event.preventDefault();
+    event.returnValue = "";
+  });
   if ("serviceWorker" in navigator) {
     const hadController = Boolean(navigator.serviceWorker.controller);
     let refreshing = false;
@@ -153,6 +162,8 @@ async function loadApp() {
 }
 
 async function selectNovel(novelId, agentId = "main", rerender = true) {
+  if (!confirmDiscardChapterEdit()) return;
+  resetChapterEdit();
   state.novel = state.novels.find((item) => item.id === novelId) || await api(`/api/novels/${novelId}`, { headers: authHeaders() });
   state.registries[novelId] = await api(`/api/novels/${novelId}/agents`, { headers: authHeaders() });
   state.expandedId = novelId;
@@ -291,12 +302,16 @@ function renderSidebar(sidebar) {
     });
   });
   sidebar.querySelector("#logout").addEventListener("click", () => {
+    if (!confirmDiscardChapterEdit()) return;
+    resetChapterEdit();
     localStorage.removeItem("token");
     state.token = "";
     renderAuth();
   });
   sidebar.querySelector("#create-novel").addEventListener("click", createNovel);
   sidebar.querySelector("#open-settings").addEventListener("click", async () => {
+    if (!confirmDiscardChapterEdit()) return;
+    resetChapterEdit();
     state.view = "settings";
     state.sidebarOpen = false;
     state.filesOpen = false;
@@ -1004,7 +1019,11 @@ async function renderChapters(main) {
   const actions = main.querySelector("#head-actions");
   actions.innerHTML = "";
   if (state.chapterPath) {
-    await renderChapterReader(body, info, state.chapterPath);
+    if (state.chapterEditing) {
+      renderChapterEditor(body, info, state.chapterPath);
+    } else {
+      await renderChapterReader(body, info, state.chapterPath);
+    }
     return;
   }
   const target = info.target_words || 0;
@@ -1119,6 +1138,7 @@ async function renderChapterReader(body, info, path) {
       <div class="chapter-reader-head row">
         <button class="btn secondary" id="back-chapters" type="button">← 返回章节列表</button>
         <button class="btn ghost" id="download-chapter" type="button">下载本章</button>
+        <button class="btn" id="edit-chapter" type="button" disabled>编辑</button>
       </div>
       <article class="file-article md-body" id="chapter-reader">正在读取…</article>
     </div>
@@ -1128,6 +1148,7 @@ async function renderChapterReader(body, info, path) {
     await renderShell();
   });
   const downloadBtn = body.querySelector("#download-chapter");
+  const editBtn = body.querySelector("#edit-chapter");
   const reader = body.querySelector("#chapter-reader");
   if (!chapter) {
     reader.textContent = "章节不存在或已被删除。";
@@ -1135,12 +1156,130 @@ async function renderChapterReader(body, info, path) {
     return;
   }
   downloadBtn.addEventListener("click", () => downloadChapter(chapter));
+  let rawContent = "";
   try {
     const file = await api(`/api/novels/${state.novel.id}/files/${encodePath(path)}`, { headers: authHeaders() });
-    fillMarkdown(reader, file.content || "");
+    rawContent = file.content || "";
+    fillMarkdown(reader, rawContent);
   } catch (err) {
     reader.textContent = err.message || "读取章节失败";
+    return;
   }
+  editBtn.disabled = false;
+  editBtn.addEventListener("click", async () => {
+    state.chapterEditing = true;
+    state.chapterDraft = rawContent;
+    state.chapterOriginal = rawContent;
+    state.chapterMtime = typeof chapter.mtime === "number" ? chapter.mtime : 0;
+    await renderShell();
+  });
+}
+
+function chapterEditDirty() {
+  return state.chapterEditing && state.chapterDraft !== state.chapterOriginal;
+}
+
+function confirmDiscardChapterEdit() {
+  if (!chapterEditDirty()) return true;
+  return window.confirm("章节还有未保存的修改，确定放弃吗？");
+}
+
+function resetChapterEdit() {
+  state.chapterEditing = false;
+  state.chapterDraft = "";
+  state.chapterOriginal = "";
+  state.chapterMtime = 0;
+}
+
+function countDraftWords(text) {
+  const cjk = (text.match(/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/g) || []).length;
+  const words = (text.match(/[A-Za-z0-9]+/g) || []).length;
+  return cjk + words;
+}
+
+function showToast(message) {
+  document.getElementById("toast")?.remove();
+  const node = document.createElement("div");
+  node.id = "toast";
+  node.className = "toast";
+  node.textContent = message;
+  document.body.appendChild(node);
+  setTimeout(() => node.remove(), 2400);
+}
+
+function renderChapterEditor(body, info, path) {
+  const chapter = (info.chapters || []).find((item) => item.path === path);
+  if (!chapter) {
+    body.innerHTML = `
+      <div class="panel-page chapters-page">
+        <div class="chapter-reader-head row">
+          <button class="btn secondary" id="cancel-edit" type="button">← 返回章节列表</button>
+        </div>
+        <div class="empty chapter-empty">章节不存在或已被删除。</div>
+      </div>
+    `;
+    body.querySelector("#cancel-edit").addEventListener("click", async () => {
+      resetChapterEdit();
+      state.chapterPath = "";
+      await renderShell();
+    });
+    return;
+  }
+  body.innerHTML = `
+    <div class="panel-page chapters-page">
+      <div class="chapter-reader-head row">
+        <button class="btn secondary" id="cancel-edit" type="button">取消</button>
+        <button class="btn" id="save-chapter" type="button">保存修改</button>
+      </div>
+      <div class="chapter-editor">
+        <textarea id="chapter-editor" spellcheck="false" placeholder="章节正文…"></textarea>
+        <div class="chapter-editor-meta muted">
+          <span id="editor-words"></span>
+          <span>修改会直接写回 ${escapeHtml(chapter.name)}.md，保存后字数与进度自动更新。</span>
+        </div>
+        <div class="error" data-error></div>
+      </div>
+    </div>
+  `;
+  const editor = body.querySelector("#chapter-editor");
+  const wordsNode = body.querySelector("#editor-words");
+  const saveBtn = body.querySelector("#save-chapter");
+  const updateWords = () => {
+    wordsNode.textContent = `当前 ${formatNumber(countDraftWords(editor.value))} 字`;
+  };
+  editor.value = state.chapterDraft;
+  updateWords();
+  editor.addEventListener("input", () => {
+    state.chapterDraft = editor.value;
+    updateWords();
+  });
+  const cancelEdit = async () => {
+    if (!confirmDiscardChapterEdit()) return;
+    resetChapterEdit();
+    await renderShell();
+  };
+  body.querySelector("#cancel-edit").addEventListener("click", cancelEdit);
+  saveBtn.addEventListener("click", async () => {
+    setError("");
+    saveBtn.disabled = true;
+    try {
+      const result = await api(`/api/novels/${state.novel.id}/chapters/content`, {
+        method: "PUT",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          path,
+          content: editor.value,
+          base_mtime: state.chapterMtime,
+        }),
+      });
+      resetChapterEdit();
+      await renderShell();
+      showToast(`已保存，共 ${formatNumber(result.chapter.words)} 字`);
+    } catch (err) {
+      saveBtn.disabled = false;
+      setError(err.message);
+    }
+  });
 }
 
 async function downloadChapter(chapter) {
