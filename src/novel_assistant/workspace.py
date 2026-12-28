@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import logging
 import shutil
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
-from novel_assistant.chapter_history import snapshot_chapter, source_for_actor
+from novel_assistant.chapter_history import atomic_write_text, snapshot_chapter, source_for_actor
 from novel_assistant.graph_files import render_graph_file
 from novel_assistant.prompts import BUILTIN_AGENTS, main_agent_record
 from novel_assistant.storage import ensure_novel_dir, novel_dir
@@ -16,8 +18,13 @@ CHAPTER_DIR = "章节"
 GRAPH_DIR = "graphs"
 CHANGELOG_FILE = "改动记录.md"
 REGISTRY_FILE = "登记表.json"
+DELETED_MARKER_TTL_SECONDS = 7 * 24 * 3600
 
 logger = logging.getLogger(__name__)
+
+# 改动记录和登记表都是「读—改—写」，同一进程里并发写入时用锁避免丢条目。
+_changelog_lock = threading.Lock()
+_registry_lock = threading.Lock()
 
 
 def deleted_marker(folder: Path) -> Path:
@@ -35,11 +42,25 @@ def ensure_novel_alive(folder: Path) -> None:
 
 def delete_novel_workspace(folder: Path) -> None:
     """删除这本小说的整个文件夹，并留下删除标记，避免仍在生成的任务把文件写回来。"""
+    cleanup_stale_deleted_markers(folder.parent)
     marker = deleted_marker(folder)
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text("deleted\n", encoding="utf-8")
     if folder.exists():
         shutil.rmtree(folder)
+
+
+def cleanup_stale_deleted_markers(root: Path, max_age_seconds: float = DELETED_MARKER_TTL_SECONDS) -> None:
+    """清理很久以前删除小说留下的标记文件；超过保留期后残留的生成任务早已结束。"""
+    if not root.is_dir():
+        return
+    cutoff = time.time() - max_age_seconds
+    for marker in root.glob(".deleted-*"):
+        try:
+            if marker.stat().st_mtime < cutoff:
+                marker.unlink(missing_ok=True)
+        except OSError:
+            continue
 
 
 class WorkspaceError(Exception):
@@ -71,6 +92,7 @@ def _safe_relative_path(relative: str) -> Path:
 def bootstrap_novel(data_dir: Path, user_id: str, novel_id: str, title: str) -> Path:
     folder = resolve_novel_path(data_dir, user_id, novel_id)
     ensure_novel_alive(folder)
+    cleanup_stale_deleted_markers(folder.parent)
     folder = ensure_novel_dir(data_dir, user_id, novel_id)
     (folder / CHAPTER_DIR).mkdir(parents=True, exist_ok=True)
     (folder / GRAPH_DIR).mkdir(parents=True, exist_ok=True)
@@ -99,7 +121,7 @@ def bootstrap_novel(data_dir: Path, user_id: str, novel_id: str, title: str) -> 
             "main": main_agent_record(),
             "agents": [{**item, "builtin": True} for item in BUILTIN_AGENTS],
         }
-        registry.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        atomic_write_text(registry, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
     main = main_agent_record()
     graph_targets = [(main["id"], main["name"], main["graph_file"])]
@@ -120,28 +142,32 @@ def bootstrap_novel(data_dir: Path, user_id: str, novel_id: str, title: str) -> 
 
 def save_registry(folder: Path, payload: dict) -> None:
     ensure_novel_alive(folder)
-    (folder / REGISTRY_FILE).write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(
+        folder / REGISTRY_FILE,
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+    )
 
 
 def add_custom_agent(folder: Path, agent_id: str, name: str, role: str, prompt: str) -> dict:
-    registry = load_registry(folder)
-    existing_ids = {registry["main"]["id"], *[item["id"] for item in registry.get("agents") or []]}
-    existing_names = {item["name"] for item in registry.get("agents") or []}
-    if agent_id in existing_ids:
-        raise WorkspaceError("智能体编号已存在")
-    if name in existing_names:
-        raise WorkspaceError("已有同名子智能体")
-    graph_file = f"{GRAPH_DIR}/{agent_id}.py"
-    record = {
-        "id": agent_id,
-        "name": name,
-        "role": role,
-        "prompt": prompt,
-        "graph_file": graph_file,
-        "builtin": False,
-    }
-    registry.setdefault("agents", []).append(record)
-    save_registry(folder, registry)
+    with _registry_lock:
+        registry = load_registry(folder)
+        existing_ids = {registry["main"]["id"], *[item["id"] for item in registry.get("agents") or []]}
+        existing_names = {item["name"] for item in registry.get("agents") or []}
+        if agent_id in existing_ids:
+            raise WorkspaceError("智能体编号已存在")
+        if name in existing_names:
+            raise WorkspaceError("已有同名子智能体")
+        graph_file = f"{GRAPH_DIR}/{agent_id}.py"
+        record = {
+            "id": agent_id,
+            "name": name,
+            "role": role,
+            "prompt": prompt,
+            "graph_file": graph_file,
+            "builtin": False,
+        }
+        registry.setdefault("agents", []).append(record)
+        save_registry(folder, registry)
     (folder / graph_file).write_text(render_graph_file(agent_id, name), encoding="utf-8")
     append_changelog(folder, "系统", f"新建子智能体「{name}」")
     return record
@@ -164,10 +190,11 @@ def read_text(folder: Path, relative: str) -> str:
 def append_changelog(folder: Path, actor: str, summary: str) -> None:
     ensure_novel_alive(folder)
     path = folder / CHANGELOG_FILE
-    existing = path.read_text(encoding="utf-8") if path.exists() else "# 改动记录\n\n"
-    if not existing.endswith("\n"):
-        existing += "\n"
-    path.write_text(existing + f"- {_now()} | {actor} | {summary}\n", encoding="utf-8")
+    with _changelog_lock:
+        existing = path.read_text(encoding="utf-8") if path.exists() else "# 改动记录\n\n"
+        if not existing.endswith("\n"):
+            existing += "\n"
+        atomic_write_text(path, existing + f"- {_now()} | {actor} | {summary}\n")
 
 
 def write_shared_file(folder: Path, relative: str, content: str, actor: str, summary: str) -> str:
@@ -187,7 +214,7 @@ def write_shared_file(folder: Path, relative: str, content: str, actor: str, sum
                 snapshot_chapter(folder, safe.as_posix(), source_for_actor(actor))
             except Exception:
                 logger.warning("保存章节历史版本失败：%s", safe.as_posix(), exc_info=True)
-    path.write_text(content, encoding="utf-8")
+    atomic_write_text(path, content)
     append_changelog(folder, actor.strip() or "未知", summary.strip() or f"更新了 {safe.as_posix()}")
     return path.read_text(encoding="utf-8")
 

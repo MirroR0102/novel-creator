@@ -400,6 +400,9 @@ async def chat_stream(
         finally:
             broker.unsubscribe(key, queue)
 
+    # 流式响应会持续到生成结束（最长 30 分钟）；提前释放查询用的数据库会话，
+    # 避免每条 SSE 连接一直占用连接池。依赖的收尾函数稍后再次 close() 是安全的。
+    db.close()
     return StreamingResponse(
         event_stream(),
         media_type="text/event-stream",

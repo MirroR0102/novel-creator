@@ -1,4 +1,11 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+
+def _require_text(value: str, label: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{label}不能为空")
+    return cleaned
 
 
 class RegisterRequest(BaseModel):
@@ -92,6 +99,16 @@ class ChatRequest(BaseModel):
     agent_id: str = Field(min_length=1, max_length=50)
     message: str = Field(min_length=1, max_length=8000)
 
+    @field_validator("agent_id")
+    @classmethod
+    def _validate_agent_id(cls, value: str) -> str:
+        return _require_text(value, "智能体编号")
+
+    @field_validator("message")
+    @classmethod
+    def _validate_message(cls, value: str) -> str:
+        return _require_text(value, "消息")
+
 
 class ChatResponse(BaseModel):
     agent_id: str
@@ -115,6 +132,16 @@ class GeneratePromptRequest(BaseModel):
     name: str = Field(min_length=1, max_length=50)
     duty: str = Field(min_length=1, max_length=500)
 
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        return _require_text(value, "名称")
+
+    @field_validator("duty")
+    @classmethod
+    def _validate_duty(cls, value: str) -> str:
+        return _require_text(value, "职能")
+
 
 class GeneratePromptResponse(BaseModel):
     prompt: str
@@ -125,6 +152,21 @@ class CustomAgentCreate(BaseModel):
     role: str = Field(min_length=1, max_length=200)
     prompt: str = Field(min_length=1, max_length=8000)
     id: str | None = Field(default=None, max_length=50)
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        return _require_text(value, "名称")
+
+    @field_validator("role")
+    @classmethod
+    def _validate_role(cls, value: str) -> str:
+        return _require_text(value, "职能")
+
+    @field_validator("prompt")
+    @classmethod
+    def _validate_prompt(cls, value: str) -> str:
+        return _require_text(value, "提示词")
 
 
 class ChapterItem(BaseModel):

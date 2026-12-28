@@ -265,4 +265,4 @@ def test_web_has_password_dialog_and_upload_guard(client):
     assert "MAX_UPLOAD_BYTES" in script
     assert "只支持上传 txt、md 文本文件" in script
     worker = client.get("/sw.js").text
-    assert "novel-assistant-v21" in worker
+    assert "novel-assistant-v22" in worker

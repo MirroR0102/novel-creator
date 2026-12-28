@@ -112,7 +112,7 @@
 
 ## 风险与依赖
 
-- 已部署到阿里云轻量应用服务器 `https://39.105.54.92/`（IP 地址 HTTPS，无域名）；IP 证书约 6 天有效，依赖服务器 `certbot-renew.timer` 自动续期（目前无续期失败告警）；T6-06、T6-08 到 T6-10 尚未复测；账号方案已定为注册登录、用户数据隔离。
+- 已部署到阿里云轻量应用服务器 `https://39.105.54.92/`（IP 地址 HTTPS，无域名）；IP 证书约 6 天有效，依赖服务器 `certbot-renew.timer` 自动续期，证书剩余不足 2 天时应用会在服务器日志写告警（仅日志）；T6-06、T6-08 到 T6-10 尚未复测；账号方案已定为注册登录、用户数据隔离。
 - 真实服务商 API Key 的成功连通和生成效果尚未测；实体手机添加到主屏幕尚未测。
 
 ## 2026-12-25 后台生成与子智能体对话记录
@@ -196,7 +196,7 @@
 - 测试：新增 `tests/test_part4_chapters.py`（字数统计、章节号解析、空小说、排序/标题/字数/排除目录、目标字数校验与持久化、续写下一章写入 `章节/第2章.md`、忙碌时 409、登录与归属、前端冒烟）；`fake_llm_server.py` 的分章节写作回复改为从用户话里解析 `第N章`。全套 pytest 114 passed；真实 uvicorn 冒烟：设置目标、续写返回 202、SSE 收到 snapshot/delta/done、章节列表与字数正确。
 - 说明：章节写作仍由模型通过 `writes` 写 `章节/某章.md` 完成；若模型不按要求的文件名写，章节列表会按实际文件显示，下次「续写第 N 章」按已解析的最大章节号 +1。
 
-### 第五部分：证书续期失败告警 — 仅服务器日志（本地已更新，待提交部署）
+### 第五部分：证书续期失败告警 — 仅服务器日志 — 已完成（已提交部署）
 
 - 新增 `cert_status.py`：`evaluate_cert_expiry`（剩余 >2 天 ok、≤2 天 warning、≤1 天 critical、≤0 expired）、`fetch_certificate_not_after`（连接 `CERT_CHECK_HOST:CERT_CHECK_PORT` 默认 `127.0.0.1:443`，忽略校验读取服务端证书到期时间）、`get_certificate_status`（读取失败返回 unavailable，不抛错）、`format_alert_message`、`CertWatcher` 后台线程（每 6 小时检查；warning/critical/expired 时 `logger.warning` 写服务器日志；同一证书同一状态只记一次；恢复后重置）。
 - 配置：`config.py` 新增 `cert_check_host`、`cert_check_port`；`main.py` 仅在 `APP_ENV=production` 时启动 `CertWatcher`（本地开发与测试不启动线程）。
@@ -204,14 +204,14 @@
 - 文档：`deploy/部署说明.md` 5.2 节补充告警与排查命令；`README.md`、`T6` 文档同步。
 - 测试：`tests/test_part5_cert_alert.py`（阈值判定、文案、无 HTTPS 返回 unavailable、本地自签证书 TLS 握手读取到期时间与 warning 判定、watcher 同一状态只记一次日志、正常/不可用时不告警、确认页面与接口不暴露证书信息）；缓存版本断言 v12 → v13。
 
-### 第六部分：章节在线编辑 — 已完成（本地，待提交部署）
+### 第六部分：章节在线编辑 — 已完成（已提交部署）
 
 - 后端：`chapters.py` 新增 `ChapterConflictError`、`_chapter_item`（章节项增加 `mtime` 浮点修改时间，供乐观锁使用）、`_atomic_write_text`（临时文件 + `os.replace` 原子替换，Windows 被占用时短暂重试）、`save_chapter_content(folder, relative, content, base_mtime)`。校验：内容字符串、无 NUL、UTF-8 不超过 2MB；路径必须通过 `_safe_relative_path` 且是 `章节/*.md`（拒绝 `目录.md`、子目录、共享资料、路径穿越）；文件必须已存在（不能借编辑接口新建章节）；`load_status(folder, "chapters") == "running"` 时拒绝；`base_mtime` 与当前 `st_mtime` 不一致时拒绝；内容与原文相同则不写文件不记改动记录；写入后追加改动记录（`用户 | 手动编辑了 章节/xx.md`）。
 - 接口：`PUT /api/novels/{novel_id}/chapters/content`，body `{path, content, base_mtime?}`，返回 `{chapter, count, total_words, target_words}`；冲突（文件已更新 / 写作智能体生成中）返回 409，参数或路径问题 400，未登录 401，非本人小说 404。`schemas.py` 新增 `ChapterContentUpdate`（content 最大 2,000,000 字符）、`ChapterSaveResponse`，`ChapterItem` 增加 `mtime`。
 - 前端：章节阅读页新增「编辑」按钮（正文读取成功后才可点）；进入编辑态后页面显示文本编辑区（`state.chapterEditing/chapterDraft/chapterOriginal/chapterMtime`）、实时字数、取消与保存按钮；保存调用新接口，成功后回到阅读页并用 toast 提示「已保存，共 X 字」；409 等错误显示在编辑区下方且保留草稿不丢失；未保存时返回/取消/切换小说/切换视图/退出登录前 `confirm` 确认，关闭标签页由 `beforeunload` 提示。`app.css` 增加 `.chapter-editor`、`.chapter-editor-meta`、`.toast` 样式；`sw.js` 缓存 v13 → v14。
 - 测试：新增 `tests/test_part6_chapter_edit.py`（保存后文件/字数/标题/总字数/改动记录更新、标题随首行变化、无改动保存不触碰文件、mtime 过期 409、写作智能体运行中 409、不存在/目录.md/共享资料/子目录/路径穿越 400、超过 2MB 400、未登录与越权、前端冒烟）；真实 uvicorn 冒烟：写章节 → 读 mtime → 保存成功字数 10→19 → 用旧 mtime 再存返回 409；`node --check app.js` 语法通过；全套 pytest 135 passed。
 
-### 第七部分：章节历史版本 + 居中确认弹窗 — 已完成（本地，待提交部署）
+### 第七部分：章节历史版本 + 居中确认弹窗 — 已完成（已提交部署）
 
 - 新增 `chapter_history.py`：历史目录 `章节/.历史/<章节名>-<sha1前8位>/`，版本文件名为 `<YYYYMMDD-HHMMSS-微秒>-<来源>.md`，来源 `manual/agent/restore/import`（页面显示 手动编辑/智能体写入/恢复版本/导入）；`snapshot_chapter` 在覆盖前保存当前内容（内容与最新历史相同则跳过），每章只保留最近 10 个版本（`MAX_VERSIONS`），单章超过 2MB 不存历史；`list_history` / `get_history_version` 只接受 `章节/*.md`（拒绝 `目录.md`、子目录、共享资料、路径穿越）；`atomic_write_text` 供章节与历史共用。
 - 写入钩子：`workspace.write_shared_file` 覆盖已有章节文件前自动快照（来源按 actor 映射：用户→manual、导入→import、其余→agent），快照失败只记日志不阻断保存；`chapters.save_chapter_content` 手动保存前存 manual；新增 `restore_chapter_history` 恢复前把当前内容存为 restore、原子写回、写改动记录；`chapters.list_chapter_history` / `read_chapter_history` 转为 WorkspaceError。
@@ -221,7 +221,7 @@
 - 测试：新增 `tests/test_part7_chapter_history.py`（智能体写入与手动保存各存旧版、相同内容不重复存、最多保留 10 版、恢复写回旧版且先存当前、重复恢复不新增、mtime 过期 409、写作智能体运行中 409、非法路径/未知版本/未登录/越权、非章节文件不产生历史、前端含历史与居中弹窗且无 window.confirm、缓存 v15）；`test_delete_novel.py` 断言改为 `confirmDialog`；真实 uvicorn 冒烟通过；全套 pytest 147 passed。
 - 说明：历史只存“写入前的旧内容”，最新内容在章节文件中；按顺序写入时三方内容都会留存（历史 + 当前文件）。写入路径尚无文件级互斥锁，极端并发下仍可能丢中间版本（已在回复中向用户说明）。
 
-### 第八部分：界面与按钮样式美化（清冷极简） — 已完成（本地，待提交部署）
+### 第八部分：界面与按钮样式美化（清冷极简） — 已完成（已提交部署）
 
 - 方向经三轮预览确认（暖纸墨色 → 清冷霜蓝 → 清冷极简），最终采用「冷白底 + 细灰线 + 单一黛蓝主色」，预览稿见未入库的 `docs/ui-preview.html`。
 - `app.css` 重写配色与视觉规则，结构与所有类名不变：`--bg #f6f8fa`、`--sidebar #eef2f6`、`--panel #fff`、`--ink #1f2933`、`--muted #6b7a88`、`--line #e3e9ef`、`--line-strong #c9d4de`、`--accent #2f5f7a`、`--accent-deep #24495e`、`--accent-soft/--user/--active #e8f0f5`、`--danger #c0392b`；新增 `--shadow-sm/md/lg`、`--serif/--sans`。
@@ -229,11 +229,11 @@
 - `index.html` 的 `theme-color` 改为 `#f6f8fa`；`sw.js` 缓存版本 v15 → v16，6 个测试文件中的版本断言同步。
 - 测试：全套 pytest 147 passed；CSS 约束检查（无 `flex-direction: row`、无 `.cert-alert`、保留 `.progress-track`/`.chapter-item`/`.chapter-editor`/`.toast`/`.history-item`/`.confirm-card`/`.btn.danger`/`.modal-mask`/`place-items: center` 等）通过。
 
-### 第九部分：桌面端布局调整 + 6 套主题 + 注册确认密码 — 已完成（本地，待提交部署）
+### 第九部分：桌面端布局调整 + 6 套主题 + 注册确认密码 — 已完成（已提交部署）
 
 - 主题：`app.css` 将全部颜色与阴影收进 CSS 变量，新增 6 套主题：`clear` 清冷（默认）、`warm` 暖纸、`forest` 森绿、`dusk` 暮紫、`rose` 蔷薇、`night` 深夜（深色，`color-scheme: dark`，覆盖气泡 / 编辑区 / 弹窗 / toast 等全部颜色）。`app.js` 顶部定义 `THEMES`、`applyTheme`（写 `html[data-theme]` 与 `localStorage.theme`，并同步 `meta[name=theme-color]`），启动时先应用；齿轮菜单新增「外观主题」入口（`#open-theme` → `openThemeDialog`），弹出居中弹窗列出 6 个带色块按钮，点选立即生效并高亮当前项，模型设置页不再包含主题块。
 - 登录页：去掉「登录后从左侧选择…」说明，改为短句「写下你的故事。」；登录 / 注册改为等宽分段切换（`.auth-switch` / `.auth-tab`）；注册模式新增「确认密码」，前端校验必填、至少 6 位、两次一致；卡片宽 380px、主按钮全宽、回车提交。
-- 侧栏：宽 300 → 264px；顶部只留品牌，「新建」改次按钮；子列表分「对话 / 页面」两组；删除按钮改为悬停（或键盘聚焦 / 触屏）才显示且隐藏时不可点；左下角改为用户名 + 齿轮按钮，点击弹出菜单：模型设置 / 修改密码 / 退出（`#gear-menu`、`closeGearMenu`，点击外部或 Esc 关闭）。
+- 侧栏：宽 300 → 264px；顶部只留品牌，「新建」改次按钮；子列表分「对话 / 页面」两组；删除按钮改为悬停（或键盘聚焦 / 触屏）才显示且隐藏时不可点；左下角改为用户名 + 齿轮按钮，点击弹出菜单：模型设置 / 修改密码 / 退出（`#gear-menu`、`closeGearMenu`，点击外部或 Esc 关闭）；后续已把主题入口也移入该菜单（见第十部分）。
 - 顶栏：改为两行标题（`.head-crumb` 小说名在上、`h2` 当前智能体或页面在下）；章节列表的「续写第 N 章」移到顶栏右侧 `#head-actions`，滚动时仍可点。
 - 对话：输入区改成一个卡片，textarea 在上，下方左侧「Enter 发送 · Shift+Enter 换行」提示、右侧发送按钮；内容区与输入区统一 820px 宽。
 - 章节：进度卡底部左侧进度说明、右侧目标字数表单排成一行（`.progress-bottom`）；列表前加「章节 · 共 N 章」；行高 60px；阅读页返回靠左，下载 / 历史 / 编辑归组靠右，正文列宽 760px、行距 1.95。
@@ -243,7 +243,7 @@
 - `sw.js` 缓存 v17 → v18，6 个测试文件中版本断言同步。
 - 测试：新增 `tests/test_part8_theme_layout.py`（6 套主题声明、主题切换与本地记忆、注册确认密码、齿轮菜单、职能文案、布局类名与约束、静态资源）；全套 pytest 154 passed；真实 uvicorn + 无头 Chrome 冒烟：登录 / 注册 / 暖纸 / 夜间 / 章节 / 阅读 / 历史 / 自建 / 共享资料 / 移动端截图核对，并验证注册不一致提示、齿轮菜单开合、弹窗按钮顺序、主题刷新保持、历史恢复两次确认与取消、隐藏删除按钮不可点。
 
-### 第十部分：新用户引导（欢迎卡 / 模型拦截 / 智能体开场介绍） — 已完成（本地，待提交部署）
+### 第十部分：新用户引导（欢迎卡 / 模型拦截 / 智能体开场介绍） — 已完成（已提交部署）
 
 - 欢迎卡：无小说时主区域渲染 `renderWelcome`（`.welcome`），替代旧文案「先在左侧新建或选择一本小说」。三步清单：① 配置大模型（已配置则显示已完成并打勾，未配置给「去配置」按钮直达设置页）② 新建小说（卡内标题输入框 + 「创建小说」，回车提交，成功后进入主智能体）③ 和主智能体说第一句话；无小说时聊天输入区隐藏，顶栏标题改为「开始使用」。
 - 无模型拦截：`hasModelKey()` 读取 `state.settings.api_key_masked`；未配置时对话输入区上方显示 `#model-tip` 提示条（「还没有配置大模型，暂时无法发送消息」+「去配置」），点击走 `openSettingsView()`；`sendChat()` 在未配置时直接阻止并报错、保留输入。保存设置后重渲染自动消失。
@@ -251,3 +251,16 @@
 - 智能体开场介绍：对话无消息时 `paintChatLog` 渲染 `agentIntroHtml()`（`.agent-intro` 卡片）替代「开始和这个智能体对话吧」：名称 + 职能 + 第一人称自述 + 能力列表（`AGENT_INTROS` 覆盖 main / outline / world / characters / chapters / review），自建子智能体用登记表里的名称与职能拼出介绍；发出第一条消息时 `showPendingLocally` 移除 `.agent-intro`。
 - `sw.js` 缓存 v19 → v20，6 个测试文件同步；新增 `test_part9_onboarding.py`（欢迎卡、模型拦截与发送守卫、开场介绍、设置返回、约束检查）。新增 CSS：`.welcome*`、`.model-tip`、`.agent-intro*`。
 - 账号切换状态残留修复：新增 `resetAppState()`（清空 novels/registries/当前小说/对话挂起/章节状态/设置/视图/定时器），`loadApp()` 开头与退出登录时调用，避免同一页面退出后登录/注册另一账号时顶栏残留上一账号的小说标题；`sw.js` 缓存 v20 → v21，`test_part9_onboarding.py` 补充断言。
+
+- 主题入口独立：齿轮菜单新增「外观主题」（`#open-theme` → `openThemeDialog` 居中弹窗，6 套主题点选即生效），模型设置页不再含主题块；`sw.js` 缓存 v18 → v19。
+
+- 主题入口独立：齿轮菜单新增「外观主题」（`#open-theme` → `openThemeDialog` 居中弹窗，6 套主题点选即生效），模型设置页不再含主题块；`sw.js` 缓存 v18 → v19。
+
+### 第十一部分：整体巡检修复（稳定性 / 安全 / 体验） — 已完成（已提交部署）
+
+- 服务商切换 bug：前端 `settingsPayload` 仅对 `requires_base_url` 的服务商提交 `base_url`，切换服务商时清空地址输入并校验自定义地址必填；后端 `resolve_runtime_config` 在服务商变化时不再沿用旧服务商的地址与模型名。
+- 稳定性：`chat_stream` 在返回 `StreamingResponse` 前 `db.close()`，避免 SSE 整个生成期间占用数据库连接；`execute_chat_turn` 把读取登记表等早期步骤纳入错误推送范围，`run_chat_turn_in_background` 兜底保证 error 事件一定发出并关闭事件通道；主智能体等待子智能体加 300 秒上限（超时报 `agent_busy`）；`workspace` 的共享资料、登记表、改动记录统一 `atomic_write_text`，改动记录与登记表读改写加锁；删除标记超过 7 天后自动清理。
+- 校验与报错：`ChatRequest`、`GeneratePromptRequest`、`CustomAgentCreate` 的空白字段返回 422 且前端能解析 422 的 `detail` 列表；LLM 请求超时改为 `timeout`（「模型响应超时，请稍后重试或换用更快的模型」），不再误报接口地址错误。
+- 认证与体验：`/api/auth/change-password` 当前密码连续错误 5 次限制 15 分钟；注册接口按 IP 限制每小时 30 次；修改密码弹窗支持 Esc 关闭；删除正在编辑的小说前先确认放弃未保存修改并调用 `resetChapterEdit()`；共享资料上传导入改为先居中确认覆盖；错误提示出现时滚动到可见位置；导出/章节下载延迟 10 秒释放对象 URL 并先把链接挂到页面。
+- 文档/清理：删除未使用的 `chat_with_agent`、`remove_turn_user_message`、`turn_has_subagent_replies` 与 `export_files` 中的 `sections`；两套 Nginx 示例补 `X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy`，线上 Nginx 已同步并重载验证；README/AGENT 过时描述更新。
+- 测试：新增 `tests/test_part10_fixes.py` 15 项（设置提交与服务商切换、SSE 释放连接、早期失败关闭事件通道、并发写改动记录、删除标记清理、等待超时、空白校验、超时归类、改密限流、前端交互与 Nginx 安全头）；`sw.js` 缓存 v21 → v22。

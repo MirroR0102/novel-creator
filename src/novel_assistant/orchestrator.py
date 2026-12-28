@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 DELEGATED_KIND = "delegated"
 DELEGATED_PROGRESS = "主智能体正在调用本智能体，正在生成…"
 BUSY_MESSAGE = "这个对话正在生成中，请等当前回复完成后再发送。"
+# 主智能体等待子智能体空闲的最长时间（秒），超时后报错让用户重试。
+DELEGATED_WAIT_SECONDS = 300.0
 
 
 class ChatBusyError(Exception):
@@ -281,6 +283,7 @@ def run_main_agent(
 def _begin_delegated_turn(folder: Path, agent: dict[str, Any], message: str, main_turn_id: str | None) -> str:
     """主智能体调用子智能体前，在该子智能体自己的对话里记下转交的用户原话，并标记为运行中。"""
     sub_turn = f"delegated-{main_turn_id or uuid4().hex}-{uuid4().hex[:8]}"
+    deadline = time.monotonic() + DELEGATED_WAIT_SECONDS
     while not begin_turn(
         folder,
         agent["id"],
@@ -290,8 +293,14 @@ def _begin_delegated_turn(folder: Path, agent: dict[str, Any], message: str, mai
         kind=DELEGATED_KIND,
         agent_name="主智能体",
     ):
-        # 用户正在直接和这个子智能体对话时，等那一轮结束再写入，避免两轮交错。
+        # 用户正在直接和这个子智能体对话时，等那一轮结束再写入，避免两轮交错；
+        # 但等待要有上限，否则页面会一直停在「正在调用…」。
         ensure_novel_alive(folder)
+        if time.monotonic() >= deadline:
+            raise LlmError(
+                "agent_busy",
+                f"子智能体「{agent['name']}」正在处理其他对话，等待超时，请稍后再试",
+            )
         time.sleep(0.3)
     return sub_turn
 
@@ -355,11 +364,6 @@ def execute_chat_turn(
     on_event 用于向页面实时推送事件（progress / delta / subagent / done / error）；
     不传时行为与以前一致，状态和结果仍写入文件供轮询。
     """
-    registry = load_registry(folder)
-    agent = _find_agent(registry, agent_id)
-    if agent is None:
-        raise LlmError("invalid_agent", "找不到这个智能体")
-
     def emit(event: dict[str, Any]) -> None:
         if on_event is None:
             return
@@ -380,6 +384,10 @@ def execute_chat_turn(
         emit({"type": "subagent", "agent_name": name, "content": reply})
 
     try:
+        registry = load_registry(folder)
+        agent = _find_agent(registry, agent_id)
+        if agent is None:
+            raise LlmError("invalid_agent", "找不到这个智能体")
         if agent_id == "main":
             result = run_main_agent(
                 folder=folder,
@@ -431,6 +439,16 @@ def run_chat_turn_in_background(
 ) -> None:
     """在后台线程里执行这一轮。使用独立的数据库会话，失败原因写入状态文件供页面轮询。"""
     db = session_factory()
+    seen = {"type": ""}
+
+    def forward(event: dict[str, Any]) -> None:
+        seen["type"] = str(event.get("type") or "")
+        if on_event is not None:
+            try:
+                on_event(event)
+            except Exception:  # noqa: BLE001
+                logger.debug("推送对话事件失败", exc_info=True)
+
     try:
         execute_chat_turn(
             folder=folder,
@@ -440,24 +458,26 @@ def run_chat_turn_in_background(
             db=db,
             fernet=fernet,
             user_id=user_id,
-            on_event=on_event,
+            on_event=forward if on_event is not None else None,
         )
     except Exception as exc:  # noqa: BLE001  失败原因已写入状态文件
         logger.info("后台生成结束但未成功：%s", exc)
+        error_text = exc.message if isinstance(exc, LlmError) else "生成失败，请稍后重试"
         try:
             from novel_assistant.conversations import load_status
 
             current = load_status(folder, agent_id)
             if current.get("status") == "running" and current.get("turn_id") == turn_id:
-                error_text = exc.message if isinstance(exc, LlmError) else "生成失败，请稍后重试"
                 save_status(folder, agent_id, status="error", progress="", turn_id=turn_id, error=error_text)
-                if on_event is not None:
-                    try:
-                        on_event({"type": "error", "turn_id": turn_id, "message": error_text})
-                    except Exception:  # noqa: BLE001
-                        pass
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001  小说已删除时状态文件无法读取，仍要通知订阅者结束
             pass
+        # 极早的失败（例如读取登记表失败）不会进入 execute_chat_turn 的推送分支，
+        # 这里兜底发一条 error，保证事件通道一定关闭、已订阅的 SSE 不会一直挂起。
+        if seen["type"] not in {"done", "error"}:
+            try:
+                forward({"type": "error", "turn_id": turn_id, "message": error_text})
+            except Exception:  # noqa: BLE001
+                pass
     finally:
         db.close()
 
@@ -471,35 +491,6 @@ def start_chat_turn_in_background(**kwargs) -> threading.Thread:
     )
     thread.start()
     return thread
-
-
-def chat_with_agent(
-    *,
-    folder: Path,
-    agent_id: str,
-    message: str,
-    db: Session,
-    fernet,
-    user_id: str,
-) -> dict[str, Any]:
-    """同步执行一轮对话（接收后立即执行）。网页接口改为后台执行，这里保留给需要同步结果的调用。"""
-    turn_id = prepare_chat_turn(
-        folder=folder,
-        agent_id=agent_id,
-        message=message,
-        db=db,
-        fernet=fernet,
-        user_id=user_id,
-    )
-    return execute_chat_turn(
-        folder=folder,
-        agent_id=agent_id,
-        message=message,
-        turn_id=turn_id,
-        db=db,
-        fernet=fernet,
-        user_id=user_id,
-    )
 
 
 def generate_agent_prompt(

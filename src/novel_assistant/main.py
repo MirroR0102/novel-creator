@@ -40,6 +40,7 @@ def create_app() -> FastAPI:
     app.state.get_db = session_dependency(session_factory)
     app.state.session_factory = session_factory
     app.state.login_limiter = LoginRateLimiter()
+    app.state.register_limiter = LoginRateLimiter(max_failures=30, window_seconds=3600)
     app.state.stream_broker = StreamBroker()
 
     if settings.is_production():

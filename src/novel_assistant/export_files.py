@@ -10,17 +10,12 @@ from novel_assistant.workspace import read_for_agent
 
 def collect_novel_text(folder: Path, title: str, part: str | None = None) -> str:
     shared = read_for_agent(folder, "导出")
-    sections: list[tuple[str, str]] = [(f"《{title}》", "")]
     files = shared["files"]
     if part and part != "all":
         content = files.get(part)
         if content is None:
             raise FileNotFoundError(part)
         return f"{part}\n\n{content}".strip() + "\n"
-    for name, content in files.items():
-        if name == "改动记录.md":
-            continue
-        sections.append((name, content))
     chunks = [f"《{title}》", ""]
     for name, content in files.items():
         if name == "改动记录.md":

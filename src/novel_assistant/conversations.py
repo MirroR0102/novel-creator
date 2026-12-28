@@ -123,28 +123,6 @@ def append_history(
         return messages
 
 
-def turn_has_subagent_replies(folder: Path, agent_id: str, turn_id: str) -> bool:
-    with _lock_for(folder, agent_id):
-        messages = _read_messages(folder, agent_id)
-    return any(
-        item.get("turn_id") == turn_id and item.get("kind") == "subagent"
-        for item in messages
-    )
-
-
-def remove_turn_user_message(folder: Path, agent_id: str, turn_id: str) -> None:
-    """生成失败时撤回这一轮刚写入的用户消息，避免留下没有回复的半截对话。"""
-    with _lock_for(folder, agent_id):
-        messages = _read_messages(folder, agent_id)
-        kept = [
-            item
-            for item in messages
-            if not (item.get("turn_id") == turn_id and item.get("role") == "user")
-        ]
-        if len(kept) != len(messages):
-            _write_messages(folder, agent_id, kept)
-
-
 def save_status(
     folder: Path,
     agent_id: str,

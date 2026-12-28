@@ -122,6 +122,11 @@ function friendlyHttpMessage(status, data) {
     return "服务暂时没有响应，请稍后刷新查看。";
   }
   const detail = data && data.detail ? data.detail : data;
+  if (Array.isArray(detail)) {
+    const first = detail[0] || {};
+    const message = typeof first.msg === "string" ? first.msg : "";
+    return message ? message.replace(/^Value error,\s*/, "") : "请求失败";
+  }
   const message = typeof detail === "string" ? detail : (detail && detail.message) || "";
   if (looksLikeHtml(message)) return "服务暂时没有响应，请稍后刷新查看。";
   return message || "请求失败";
@@ -143,7 +148,10 @@ async function api(path, options = {}) {
 function setError(message) {
   state.error = message || "";
   const node = document.querySelector("[data-error]");
-  if (node) node.textContent = state.error;
+  if (!node) return;
+  node.textContent = state.error;
+  // 错误节点在页面底部，手机视口里可能被挡住，出现错误时滚动到可见位置。
+  if (state.error) node.scrollIntoView({ block: "nearest" });
 }
 
 function closeGearMenu() {
@@ -561,7 +569,14 @@ function openPasswordDialog() {
     </div>`
   );
   document.body.appendChild(mask);
-  const close = () => mask.remove();
+  const onKey = (event) => {
+    if (event.key === "Escape") close();
+  };
+  const close = () => {
+    document.removeEventListener("keydown", onKey);
+    mask.remove();
+  };
+  document.addEventListener("keydown", onKey);
   mask.addEventListener("click", (event) => {
     if (event.target === mask) close();
   });
@@ -614,6 +629,8 @@ function openPasswordDialog() {
 async function deleteNovel(novelId) {
   const novel = state.novels.find((item) => item.id === novelId);
   if (!novel) return;
+  const deletingCurrent = Boolean(state.novel && state.novel.id === novelId);
+  if (deletingCurrent && !(await confirmDiscardChapterEdit())) return;
   const ok = await confirmDialog({
     title: "删除小说",
     message: `确定删除小说「${novel.title}」吗？删除后，这本小说的共享资料、对话记录和子智能体都会一起删除，且不能恢复。`,
@@ -630,6 +647,7 @@ async function deleteNovel(novelId) {
       if (key.startsWith(`${novelId}:`)) delete state.pendingChats[key];
     });
     if (state.novel && state.novel.id === novelId) {
+      resetChapterEdit();
       state.novel = null;
       state.agentId = "main";
       state.view = "chat";
@@ -1865,8 +1883,10 @@ async function downloadChapter(chapter) {
   const link = document.createElement("a");
   link.href = url;
   link.download = `${state.novel.title} · ${chapter.name}.txt`;
+  document.body.appendChild(link);
   link.click();
-  URL.revokeObjectURL(url);
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 async function renderFiles(main) {
@@ -1929,8 +1949,17 @@ async function renderFiles(main) {
       setError("文件不能超过 10MB");
       return;
     }
+    const target = state.filePath === "改动记录.md" ? "大纲.md" : state.filePath;
+    const ok = await confirmDialog({
+      title: "覆盖导入",
+      message: `上传的文件会替换「${target}」当前的全部内容，原内容只保留一条改动记录，不能恢复。确定继续吗？`,
+      confirmText: "覆盖导入",
+      cancelText: "取消",
+      danger: true,
+    });
+    if (!ok) return;
     const form = new FormData();
-    form.append("target", state.filePath === "改动记录.md" ? "大纲.md" : state.filePath);
+    form.append("target", target);
     form.append("file", file);
     try {
       await api(`/api/novels/${state.novel.id}/import`, {
@@ -2002,12 +2031,16 @@ function renderCustom(body) {
 async function renderSettings(body) {
   state.providers = await api("/api/llm/providers", { headers: authHeaders() });
   const current = state.settings || {};
+  const isCustomProvider = (id) => {
+    const provider = state.providers.find((item) => item.id === id);
+    return Boolean(provider && provider.requires_base_url);
+  };
   const options = state.providers.map((item) => `<option value="${item.id}" ${item.id === current.provider ? "selected" : ""}>${item.name}</option>`).join("");
   body.innerHTML = `
     <div class="panel-page form-page stack">
       <p class="set-note">当前 Key：${current.api_key_masked || "尚未保存"}。获取可用模型时可使用已保存的 Key；保存设置时仍需填写 Key。</p>
       <label>服务商<select id="provider">${options}</select></label>
-      <label id="base-url-wrap">自定义地址<input id="base-url" placeholder="https://example.com/v1" value="${escapeHtml(current.base_url || "")}" /></label>
+      <label id="base-url-wrap">自定义地址<input id="base-url" placeholder="https://example.com/v1" value="${escapeHtml(isCustomProvider(current.provider) ? (current.base_url || "") : "")}" /></label>
       <label>API Key<input id="api-key" type="password" placeholder="请填写 API Key" /></label>
       <div class="input-row">
         <button class="btn secondary" id="load-models" type="button">获取可用模型</button>
@@ -2030,10 +2063,23 @@ async function renderSettings(body) {
     body.querySelector("#base-url-wrap").style.display = provider && provider.requires_base_url ? "flex" : "none";
     fillModels(provider ? provider.models : []);
   };
-  providerSelect.addEventListener("change", syncCustom);
+  const customAddressMissing = () => {
+    if (isCustomProvider(providerSelect.value) && !body.querySelector("#base-url").value.trim()) {
+      setError("请填写自定义接口地址");
+      return true;
+    }
+    return false;
+  };
+  providerSelect.addEventListener("change", () => {
+    // 切换服务商时清空地址，避免把上一个服务商的地址带过去。
+    body.querySelector("#base-url").value = "";
+    setError("");
+    syncCustom();
+  });
   syncCustom();
   const sourceHint = body.querySelector("#models-source");
   body.querySelector("#load-models").addEventListener("click", async () => {
+    if (customAddressMissing()) return;
     try {
       const result = await api("/api/llm/models", {
         method: "POST",
@@ -2049,6 +2095,7 @@ async function renderSettings(body) {
     }
   });
   body.querySelector("#save-settings").addEventListener("click", async () => {
+    if (customAddressMissing()) return;
     try {
       state.settings = await api("/api/llm/settings", {
         method: "PUT",
@@ -2063,12 +2110,17 @@ async function renderSettings(body) {
 }
 
 function settingsPayload(card, includeModel) {
+  const providerId = card.querySelector("#provider").value;
+  const provider = (state.providers || []).find((item) => item.id === providerId);
   const payload = {
-    provider: card.querySelector("#provider").value,
+    provider: providerId,
     api_key: card.querySelector("#api-key").value.trim(),
   };
-  const baseUrl = card.querySelector("#base-url").value.trim();
-  if (baseUrl) payload.base_url = baseUrl;
+  // 只有自定义服务商才提交地址；否则会把上次保存的旧地址带给新服务商。
+  if (provider && provider.requires_base_url) {
+    const baseUrl = card.querySelector("#base-url").value.trim();
+    if (baseUrl) payload.base_url = baseUrl;
+  }
   if (includeModel) payload.model = card.querySelector("#model").value;
   return payload;
 }
@@ -2085,8 +2137,11 @@ async function downloadExport(format) {
   link.href = url;
   const ext = format === "docx" ? "docx" : (format === "md" ? "md" : "txt");
   link.download = `${state.novel.title}.${ext}`;
+  document.body.appendChild(link);
   link.click();
-  URL.revokeObjectURL(url);
+  link.remove();
+  // 延迟释放，避免部分浏览器（尤其 Safari/iOS）下载还没开始就失效。
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 function isFinalAssistant(item) {

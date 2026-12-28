@@ -39,12 +39,22 @@ def register(payload: RegisterRequest, request: Request, db: Session = Depends(g
     username = payload.username.strip()
     if not username:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="用户名不能为空")
+    limiter: LoginRateLimiter = request.app.state.register_limiter
+    key = f"register|{_client_ip(request)}"
+    retry_after = limiter.retry_after(key)
+    if retry_after > 0:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="注册过于频繁，请稍后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
     existing = db.scalar(select(User).where(User.username == username))
     if existing is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="用户名已存在")
 
     user = User(username=username, password_hash=hash_password(payload.password))
     db.add(user)
+    limiter.record_failure(key)
     try:
         db.commit()
     except IntegrityError:
@@ -83,8 +93,19 @@ def change_password(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> TokenResponse:
+    limiter: LoginRateLimiter = request.app.state.login_limiter
+    key = f"change-password|{current_user.id}"
+    retry_after = limiter.retry_after(key)
+    if retry_after > 0:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="密码错误次数过多，请稍后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
     if not verify_password(payload.current_password, current_user.password_hash):
+        limiter.record_failure(key)
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="当前密码不正确")
+    limiter.reset(key)
     if payload.new_password == payload.current_password:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="新密码不能和当前密码相同")
     current_user.password_hash = hash_password(payload.new_password)

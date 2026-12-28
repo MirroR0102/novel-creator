@@ -92,7 +92,7 @@ def _request(method: str, urls: list[str], api_key: str, json_body: dict[str, An
                     last_connect_error = exc
                     continue
                 except httpx.TimeoutException as exc:
-                    raise LlmError("invalid_base_url", "接口地址连接超时，请检查地址是否正确") from exc
+                    raise LlmError("timeout", "模型响应超时，请稍后重试或换用更快的模型") from exc
                 payload: Any
                 try:
                     payload = response.json()
@@ -250,7 +250,7 @@ def chat_complete_stream(
     except LlmError:
         raise
     except httpx.TimeoutException as exc:
-        raise LlmError("invalid_base_url", "接口地址连接超时，请检查地址是否正确") from exc
+        raise LlmError("timeout", "模型响应超时，请稍后重试或换用更快的模型") from exc
     except httpx.HTTPError as exc:
         raise LlmError("invalid_base_url", "接口地址不正确或无法访问") from exc
     raise LlmError("invalid_base_url", "接口地址不正确或无法访问") from last_connect_error
@@ -281,12 +281,17 @@ def resolve_runtime_config(
     if not resolved_key:
         raise LlmError("invalid_key", "请填写 API Key")
 
+    # 切换服务商时不沿用旧服务商的地址和模型名，避免把请求发到旧地址或带错模型。
+    same_provider = saved is not None and saved.provider == resolved_provider
     try:
-        resolved_base = resolve_base_url(resolved_provider, base_url or (saved.base_url if saved else None))
+        resolved_base = resolve_base_url(
+            resolved_provider,
+            base_url or (saved.base_url if same_provider else None),
+        )
     except ValueError as exc:
         raise LlmError("invalid_base_url", str(exc)) from exc
 
-    resolved_model = (model or (saved.model if saved else "")).strip()
+    resolved_model = (model or (saved.model if same_provider else "")).strip()
     return resolved_provider, resolved_key, resolved_base, resolved_model
 
 
