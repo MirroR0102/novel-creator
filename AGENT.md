@@ -221,3 +221,11 @@
 - 测试：新增 `tests/test_part7_chapter_history.py`（智能体写入与手动保存各存旧版、相同内容不重复存、最多保留 10 版、恢复写回旧版且先存当前、重复恢复不新增、mtime 过期 409、写作智能体运行中 409、非法路径/未知版本/未登录/越权、非章节文件不产生历史、前端含历史与居中弹窗且无 window.confirm、缓存 v15）；`test_delete_novel.py` 断言改为 `confirmDialog`；真实 uvicorn 冒烟通过；全套 pytest 147 passed。
 - 说明：历史只存“写入前的旧内容”，最新内容在章节文件中；按顺序写入时三方内容都会留存（历史 + 当前文件）。写入路径尚无文件级互斥锁，极端并发下仍可能丢中间版本（已在回复中向用户说明）。
 
+### 第八部分：界面与按钮样式美化（清冷极简） — 已完成（本地，待提交部署）
+
+- 方向经三轮预览确认（暖纸墨色 → 清冷霜蓝 → 清冷极简），最终采用「冷白底 + 细灰线 + 单一黛蓝主色」，预览稿见未入库的 `docs/ui-preview.html`。
+- `app.css` 重写配色与视觉规则，结构与所有类名不变：`--bg #f6f8fa`、`--sidebar #eef2f6`、`--panel #fff`、`--ink #1f2933`、`--muted #6b7a88`、`--line #e3e9ef`、`--line-strong #c9d4de`、`--accent #2f5f7a`、`--accent-deep #24495e`、`--accent-soft/--user/--active #e8f0f5`、`--danger #c0392b`；新增 `--shadow-sm/md/lg`、`--serif/--sans`。
+- 具体：去掉按钮阴影、hover 位移与渐变色；主按钮黛蓝实心，次按钮白底细边，ghost 改为无边框文字按钮；输入框/下拉/文本域圆角 9px、聚焦黛蓝描边 + 淡蓝光环；侧栏与文件栏背景 `--sidebar`，智能体/导航项改为扁平透明项，选中态浅蓝底 + 黛蓝字；小说标题卡片保留白底细边；对话页主区白底，用户气泡浅蓝 `#e8f0f5` + 边 `#d5e3ec`，智能体气泡白底细边；进度条纯色 `--accent`；章节列表与历史卡片 hover 只变底色不位移；弹窗遮罩 `rgba(18,30,42,0.32)`、白卡片圆角 14px；toast 深灰蓝胶囊 `#22303c`；标题（`.brand`、侧栏/顶栏标题、章节与历史标题、`.modal-card h3`、Markdown 标题、编辑区）使用衬线字体，正文保持无衬线。
+- `index.html` 的 `theme-color` 改为 `#f6f8fa`；`sw.js` 缓存版本 v15 → v16，6 个测试文件中的版本断言同步。
+- 测试：全套 pytest 147 passed；CSS 约束检查（无 `flex-direction: row`、无 `.cert-alert`、保留 `.progress-track`/`.chapter-item`/`.chapter-editor`/`.toast`/`.history-item`/`.confirm-card`/`.btn.danger`/`.modal-mask`/`place-items: center` 等）通过。
+
