@@ -72,7 +72,42 @@ function setError(message) {
   if (node) node.textContent = state.error;
 }
 
+const CERT_ALERT_KEY = "cert-alert-dismissed";
+
+function certAlertText(info) {
+  const notAfter = (info.not_after || "").replace("T", " ").replace(/\+00:00$/, " UTC");
+  if (info.status === "expired") {
+    return `HTTPS 证书已过期（${notAfter}），请立即检查服务器证书续期。`;
+  }
+  const days = typeof info.days_remaining === "number" ? info.days_remaining.toFixed(1) : "未知";
+  const urgent = info.status === "critical" ? "请立即检查服务器 certbot 续期日志。" : "自动续期可能没有成功，请检查服务器 certbot 续期日志。";
+  return `HTTPS 证书将在约 ${days} 天后到期（${notAfter}），${urgent}`;
+}
+
+async function checkCertAlert() {
+  const slot = document.getElementById("cert-alert");
+  if (!slot) return;
+  let info;
+  try {
+    info = await api("/api/system/certificate");
+  } catch {
+    return;
+  }
+  if (!info || !["warning", "critical", "expired"].includes(info.status)) return;
+  const key = `${info.status}:${info.not_after}`;
+  if (sessionStorage.getItem(CERT_ALERT_KEY) === key) return;
+  slot.className = `cert-alert ${info.status}`;
+  slot.innerHTML = '<span class="cert-alert-text"></span><button type="button" class="cert-alert-close">关闭</button>';
+  slot.querySelector(".cert-alert-text").textContent = certAlertText(info);
+  slot.querySelector(".cert-alert-close").addEventListener("click", () => {
+    sessionStorage.setItem(CERT_ALERT_KEY, key);
+    slot.hidden = true;
+  });
+  slot.hidden = false;
+}
+
 async function boot() {
+  checkCertAlert();
   if ("serviceWorker" in navigator) {
     const hadController = Boolean(navigator.serviceWorker.controller);
     let refreshing = false;

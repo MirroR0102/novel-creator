@@ -5,6 +5,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from novel_assistant.config import Settings
+from novel_assistant.cert_status import CertWatcher
 from novel_assistant.conversations import interrupt_unfinished_runs
 from novel_assistant.crypto import derive_fernet, load_or_create_encryption_key
 from novel_assistant.database import Base, make_engine, make_session_factory, session_dependency
@@ -40,6 +41,16 @@ def create_app() -> FastAPI:
     app.state.session_factory = session_factory
     app.state.login_limiter = LoginRateLimiter()
     app.state.stream_broker = StreamBroker()
+
+    if settings.is_production():
+        # 生产环境每 6 小时检查一次 HTTPS 证书，续期失败（剩余不足 2 天）时写告警日志并推送 webhook。
+        watcher = CertWatcher(
+            settings.cert_check_host,
+            settings.cert_check_port,
+            settings.cert_alert_webhook,
+        )
+        watcher.start()
+        app.state.cert_watcher = watcher
 
     app.include_router(health.router)
     app.include_router(auth.router)

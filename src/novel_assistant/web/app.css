@@ -15,9 +15,18 @@
 
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--ink); font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+body { display: flex; flex-flow: column nowrap; }
 button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
-#app { height: 100%; min-height: 0; overflow: hidden; }
+#app { flex: 1 1 auto; height: auto; min-height: 0; overflow: hidden; }
+
+/* 证书到期告警横幅：位于页面最顶部，占文档流，不遮挡内容。 */
+.cert-alert { flex: 0 0 auto; display: flex; align-items: center; gap: 10px; padding: 8px 14px; font-size: 14px; line-height: 1.5; background: #fff7e6; color: #7a4b00; border-bottom: 1px solid #f0b429; }
+.cert-alert[hidden] { display: none; }
+.cert-alert.critical, .cert-alert.expired { background: #fde8e6; color: #8a1c12; border-bottom-color: #e3a8a2; }
+.cert-alert-text { flex: 1 1 auto; min-width: 0; }
+.cert-alert-close { flex: 0 0 auto; border: 1px solid currentColor; background: transparent; color: inherit; border-radius: 8px; padding: 4px 10px; font-size: 12px; }
+.cert-alert-close:hover { background: rgba(17, 17, 17, 0.06); }
 
 .auth-wrap { height: 100%; overflow: auto; display: grid; place-items: center; padding: 24px; background: #ffffff; color: #111111; }
 .card { width: min(420px, 100%); background: #ffffff; border: 1px solid var(--line); border-radius: 18px; padding: 22px; box-shadow: 0 8px 24px rgba(17, 17, 17, 0.06); }

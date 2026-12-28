@@ -188,10 +188,19 @@
 - 未做/说明：事件广播在进程内内存中，多 worker 或重启会丢（现有单进程 uvicorn 无影响）；页面刷新后重新订阅拿到快照继续显示；委托中的子智能体页面仍靠轮询；Nginx 线上配置无需改动（响应头已控制不缓冲）。
 - 部署与缓存说明：部署后曾出现「页面仍整段输出」——原因是浏览器旧标签页一直运行部署前加载的旧版 `app.js`（Service Worker 已在后台更新但页面不自动重载），服务器日志只有 1.5 秒轮询、没有 `/stream` 请求；用户关闭标签页重开后流式生效。第四部分已在 `boot()` 增加 `controllerchange` 监听（已有 controller 时新版本接管后自动刷新一次）。
 
-### 第四部分：章节管理 — 已完成（本地，待提交部署）
+### 第四部分：章节管理 — 已完成并部署（提交 c2257d4）
 
 - 后端新增 `chapters.py`：`count_words`（中文按字、连续英文/数字按一个词，忽略空白标点）、章节号解析（`第12章`、`第一章`、`第二十三章`、`第一百零三章`）、章节列表（扫描 `章节/*.md`，排除 `目录.md`，按章节号自然排序，返回标题、字数、更新时间、路径）、目标字数读写（`写作设置.json`，0–1000 万）、`next_chapter_prompt`。
 - 新接口：`GET /api/novels/{novel_id}/chapters`（列表 + 总字数 + 目标字数 + 下一章编号）；`PUT /api/novels/{novel_id}/chapters/settings`（保存目标字数）；`POST /api/novels/{novel_id}/chapters/next`（让「分章节写作」子智能体续写下一章，复用 `prepare_chat_turn` + 后台线程 + SSE 事件通道，返回 202 与 chapter/filename/message；该智能体正在生成时返回 409）。`routers/novels.py` 抽出 `_start_turn` 复用聊天与续写逻辑。
 - 前端：左侧小说下新增「章节」入口；章节页显示写作进度条（总字数 / 目标字数、完成百分比、距目标还差多少、章节数）、目标字数设置表单、章节列表（标题、文件名、字数、更新时间）；点章节进入只读阅读页并可下载本章 txt；「续写第 N 章」按钮调用续写接口后自动切到「分章节写作」智能体对话页并接入 SSE 逐字显示。`sw.js` 缓存 v10 → v11；`boot()` 增加 `controllerchange` 自动刷新；`app.css` 增加章节页样式（`.progress-card` / `.progress-track` / `.chapter-item` 等）。
 - 测试：新增 `tests/test_part4_chapters.py`（字数统计、章节号解析、空小说、排序/标题/字数/排除目录、目标字数校验与持久化、续写下一章写入 `章节/第2章.md`、忙碌时 409、登录与归属、前端冒烟）；`fake_llm_server.py` 的分章节写作回复改为从用户话里解析 `第N章`。全套 pytest 114 passed；真实 uvicorn 冒烟：设置目标、续写返回 202、SSE 收到 snapshot/delta/done、章节列表与字数正确。
 - 说明：章节写作仍由模型通过 `writes` 写 `章节/某章.md` 完成；若模型不按要求的文件名写，章节列表会按实际文件显示，下次「续写第 N 章」按已解析的最大章节号 +1。
+
+### 第五部分：证书续期失败告警 — 已完成（本地，待提交部署）
+
+- 新增 `cert_status.py`：`evaluate_cert_expiry`（剩余 >2 天 ok、≤2 天 warning、≤1 天 critical、≤0 expired）、`fetch_certificate_not_after`（连接 `CERT_CHECK_HOST:CERT_CHECK_PORT` 默认 `127.0.0.1:443`，忽略校验读取服务端证书到期时间）、`get_certificate_status`（读取失败返回 unavailable，不抛错）、`format_alert_message`、`send_alert_webhook`（钉钉/企业微信群机器人文本格式 `{"msgtype":"text","text":{"content":...}}`，失败只记日志）、`CertWatcher` 后台线程（每 6 小时检查；warning/critical/expired 时写 `logger.warning` 并在配置了 webhook 时推送；同一证书同一状态只告警一次；恢复后重置）。
+- 配置：`config.py` 新增 `cert_check_host`、`cert_check_port`、`cert_alert_webhook`（默认空，不推送）。`main.py` 仅在 `APP_ENV=production` 时启动 `CertWatcher`（本地开发与测试不启动线程）。
+- 接口：`GET /api/system/certificate`（公开只读，返回 status / days_remaining / not_after / checked_at，不暴露敏感信息），由 `routers/health.py` 提供。
+- 前端：`index.html` 顶部新增 `#cert-alert` 横幅容器；`body` 改为纵向 flex 布局，横幅占文档流不遮挡页面；`app.js` 新增 `checkCertAlert()`（`boot()` 时调用，只在 warning/critical/expired 时显示黄色/红色提醒条，文案含剩余天数与到期时间，关闭后本次会话不再弹出）；`app.css` 新增 `.cert-alert` 样式；`sw.js` 缓存 v11 → v12。
+- 文档：`deploy/部署说明.md` 5.2 节补充告警说明（页面横幅 / 服务器日志 / 可选 webhook 配置示例与排查命令）；`deploy/env.production.example`、`.env.example` 增加 `CERT_ALERT_WEBHOOK`；`README.md` 补充说明。
+- 测试：新增 `tests/test_part5_cert_alert.py`（阈值判定、文案、无 HTTPS 返回 unavailable、本地自签证书 TLS 握手读取到期时间与 warning 判定、接口返回、watcher 只告警一次并调用 webhook、webhook 载荷、前端横幅冒烟）；4 处缓存版本断言同步 v12。
