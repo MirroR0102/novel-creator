@@ -25,6 +25,8 @@ DELEGATED_PROGRESS = "主智能体正在调用本智能体，正在生成…"
 BUSY_MESSAGE = "这个对话正在生成中，请等当前回复完成后再发送。"
 # 主智能体等待子智能体空闲的最长时间（秒），超时后报错让用户重试。
 DELEGATED_WAIT_SECONDS = 300.0
+# 流式输出期间刷新状态文件 updated_at 的最小间隔（秒），避免长回复被误判为已中断。
+STATUS_TOUCH_INTERVAL_SECONDS = 30.0
 
 
 class ChatBusyError(Exception):
@@ -372,13 +374,33 @@ def execute_chat_turn(
         except Exception:  # noqa: BLE001  推送失败不应影响生成本身
             logger.debug("推送对话事件失败", exc_info=True)
 
+    progress_state = {"text": "正在生成…"}
+    last_touch = {"at": time.monotonic()}
+
     def on_progress(text: str) -> None:
+        progress_state["text"] = text
+        last_touch["at"] = time.monotonic()
         save_status(folder, agent_id, status="running", progress=text, turn_id=turn_id)
         emit({"type": "progress", "text": text})
 
     def on_delta(text: str) -> None:
-        if text:
-            emit({"type": "delta", "text": text})
+        if not text:
+            return
+        emit({"type": "delta", "text": text})
+        now = time.monotonic()
+        if now - last_touch["at"] >= STATUS_TOUCH_INTERVAL_SECONDS:
+            # 流式回复可能持续很久，定期刷新状态时间，避免 20 分钟后被判定为「生成可能已中断」。
+            last_touch["at"] = now
+            try:
+                save_status(
+                    folder,
+                    agent_id,
+                    status="running",
+                    progress=progress_state["text"],
+                    turn_id=turn_id,
+                )
+            except (WorkspaceError, OSError):
+                logger.debug("刷新对话状态失败", exc_info=True)
 
     def on_subagent(name: str, reply: str) -> None:
         emit({"type": "subagent", "agent_name": name, "content": reply})

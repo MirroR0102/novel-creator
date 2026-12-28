@@ -1,4 +1,4 @@
-const CACHE = "novel-assistant-v22";
+const CACHE = "novel-assistant-v23";
 const ASSETS = ["/", "/app.css", "/app.js", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (event) => {

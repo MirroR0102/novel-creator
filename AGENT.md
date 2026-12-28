@@ -254,8 +254,6 @@
 
 - 主题入口独立：齿轮菜单新增「外观主题」（`#open-theme` → `openThemeDialog` 居中弹窗，6 套主题点选即生效），模型设置页不再含主题块；`sw.js` 缓存 v18 → v19。
 
-- 主题入口独立：齿轮菜单新增「外观主题」（`#open-theme` → `openThemeDialog` 居中弹窗，6 套主题点选即生效），模型设置页不再含主题块；`sw.js` 缓存 v18 → v19。
-
 ### 第十一部分：整体巡检修复（稳定性 / 安全 / 体验） — 已完成（已提交部署）
 
 - 服务商切换 bug：前端 `settingsPayload` 仅对 `requires_base_url` 的服务商提交 `base_url`，切换服务商时清空地址输入并校验自定义地址必填；后端 `resolve_runtime_config` 在服务商变化时不再沿用旧服务商的地址与模型名。
@@ -264,3 +262,13 @@
 - 认证与体验：`/api/auth/change-password` 当前密码连续错误 5 次限制 15 分钟；注册接口按 IP 限制每小时 30 次；修改密码弹窗支持 Esc 关闭；删除正在编辑的小说前先确认放弃未保存修改并调用 `resetChapterEdit()`；共享资料上传导入改为先居中确认覆盖；错误提示出现时滚动到可见位置；导出/章节下载延迟 10 秒释放对象 URL 并先把链接挂到页面。
 - 文档/清理：删除未使用的 `chat_with_agent`、`remove_turn_user_message`、`turn_has_subagent_replies` 与 `export_files` 中的 `sections`；两套 Nginx 示例补 `X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy`，线上 Nginx 已同步并重载验证；README/AGENT 过时描述更新。
 - 测试：新增 `tests/test_part10_fixes.py` 15 项（设置提交与服务商切换、SSE 释放连接、早期失败关闭事件通道、并发写改动记录、删除标记清理、等待超时、空白校验、超时归类、改密限流、前端交互与 Nginx 安全头）；`sw.js` 缓存 v21 → v22。
+
+### 第十二部分：第二轮巡检修复（长回复心跳 / 输入校验 / 误登出 / 定时备份） — 已完成（已提交部署）
+
+- 长回复状态心跳：`orchestrator.execute_chat_turn` 的 `on_delta` 每 `STATUS_TOUCH_INTERVAL_SECONDS`（30 秒）刷新一次 `status` 文件的 `updated_at`（保留最新 progress 文字），流式生成超过 20 分钟不再被误判为「生成可能已中断」。
+- 模型配置：`providers.resolve_base_url` 只接受 `http://` / `https://` 且必须包含主机名，拒绝 `ftp://`、`file://`、含空白等地址；前端保存前同样检查并提示，保存设置成功显示 toast「模型设置已保存」，「获取可用模型」与「测试并保存」期间禁用按钮，未选择模型时提示先获取；`LlmSettingsUpdate` / `LlmModelsRequest` 的服务商与模型名去空白后非空，`NovelCreateRequest.title` 同样去空白校验。
+- 账号与密码：`RegisterRequest` 用户名先 strip 再校验 2–32 位；bcrypt 仅支持 72 字节密码，`RegisterRequest.password` / `ChangePasswordRequest.new_password` 增加 UTF-8 字节长度校验（避免 25 个汉字密码触发 500），前端注册/改密同步预检。
+- 稳定性：`complete_for_user` 读取保存的模型配置后主动 `db.rollback()` 释放查询事务，后台生成线程不再在整段生成期间占用数据库连接；连接池调至 10+20；`save_chapter_settings`、`bootstrap_novel` 默认文件、graph 文件、子智能体 graph 统一原子写；删除小说目录失败时撤销删除标记；`LoginRateLimiter` 超过 1000 个 key 时清理过期记录。
+- 前端防误操作/误登出：弹窗重复打开前先关闭旧弹窗并清理 Esc 监听（`closeExistingModal` / `mask._close`）；`selectNovel` 返回布尔值，编辑中切换页面在「继续编辑」时不再跳转；`api()` 遇到 401 清理会话、关闭弹窗并回登录页提示「登录已过期」；`boot` 在网络错误或加载失败时保留登录状态并显示可重试的加载失败页（`renderLoadError`）；`resetAppState` 清空 providers；异步渲染回调在旧容器已脱离文档时放弃更新（`isConnected`），避免快速切换页面时报错；流式事件只处理当前 pending 轮次；自建智能体「AI 生成提示词」「保存子智能体」请求期间禁用按钮。
+- 运维：`deploy/backup.sh` 默认清理 30 天前的旧备份；线上新增 `/etc/cron.d/novel-assistant-backup` 每天 03:30 自动备份；部署说明同步。
+- 测试：新增 `tests/test_part11_polish.py` 12 项；`sw.js` 缓存 v22 → v23，6 个测试文件同步；全套 pytest 188 passed；无头 Chrome 冒烟验证注册长密码拦截、编辑中取消切换、放弃修改、弹窗重复打开与 Esc、401 自动回登录页。

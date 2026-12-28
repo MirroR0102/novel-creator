@@ -46,8 +46,13 @@ def delete_novel_workspace(folder: Path) -> None:
     marker = deleted_marker(folder)
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text("deleted\n", encoding="utf-8")
-    if folder.exists():
-        shutil.rmtree(folder)
+    try:
+        if folder.exists():
+            shutil.rmtree(folder)
+    except OSError:
+        # 文件夹没删干净时撤掉标记，否则这段记录会永久无法访问。
+        marker.unlink(missing_ok=True)
+        raise
 
 
 def cleanup_stale_deleted_markers(root: Path, max_age_seconds: float = DELETED_MARKER_TTL_SECONDS) -> None:
@@ -106,13 +111,13 @@ def bootstrap_novel(data_dir: Path, user_id: str, novel_id: str, title: str) -> 
     for relative, content in defaults.items():
         path = folder / relative
         if not path.exists():
-            path.write_text(content, encoding="utf-8")
+            atomic_write_text(path, content)
 
     changelog = folder / CHANGELOG_FILE
     if not changelog.exists():
-        changelog.write_text(
+        atomic_write_text(
+            changelog,
             f"# 改动记录\n\n- {_now()} | 系统 | 创建小说《{title}》，并初始化共享资料与五个基础子智能体\n",
-            encoding="utf-8",
         )
 
     registry = folder / REGISTRY_FILE
@@ -135,7 +140,7 @@ def bootstrap_novel(data_dir: Path, user_id: str, novel_id: str, title: str) -> 
             or "{agent_name}" in current
             or "RUNTIME_HANDLER" not in current
         ):
-            path.write_text(render_graph_file(agent_id, agent_name), encoding="utf-8")
+            atomic_write_text(path, render_graph_file(agent_id, agent_name))
     (folder / "对话").mkdir(parents=True, exist_ok=True)
     return folder
 
@@ -168,7 +173,7 @@ def add_custom_agent(folder: Path, agent_id: str, name: str, role: str, prompt: 
         }
         registry.setdefault("agents", []).append(record)
         save_registry(folder, registry)
-    (folder / graph_file).write_text(render_graph_file(agent_id, name), encoding="utf-8")
+    atomic_write_text(folder / graph_file, render_graph_file(agent_id, name))
     append_changelog(folder, "系统", f"新建子智能体「{name}」")
     return record
 

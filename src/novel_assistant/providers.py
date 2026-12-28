@@ -46,6 +46,21 @@ def get_provider(provider_id: str) -> dict[str, Any] | None:
     return None
 
 
+_ALLOWED_URL_SCHEMES = {"http", "https"}
+
+
+def _validate_base_url(value: str) -> str:
+    from urllib.parse import urlparse
+
+    cleaned = value.strip().rstrip("/")
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError("接口地址不能包含空白字符")
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in _ALLOWED_URL_SCHEMES or not parsed.netloc:
+        raise ValueError("接口地址需以 http:// 或 https:// 开头，并填写完整域名")
+    return cleaned
+
+
 def resolve_base_url(provider_id: str, base_url: str | None) -> str:
     provider = get_provider(provider_id)
     if provider is None:
@@ -53,7 +68,7 @@ def resolve_base_url(provider_id: str, base_url: str | None) -> str:
     if provider["requires_base_url"]:
         if not base_url or not base_url.strip():
             raise ValueError("自定义服务商需要填写接口地址")
-        return base_url.strip().rstrip("/")
+        return _validate_base_url(base_url)
     if base_url and base_url.strip():
-        return base_url.strip().rstrip("/")
+        return _validate_base_url(base_url)
     return str(provider["base_url"]).rstrip("/")

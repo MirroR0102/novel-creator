@@ -65,9 +65,16 @@ const $ = (html) => {
   return box.firstElementChild;
 };
 
+function closeExistingModal(selector) {
+  const existing = document.querySelector(selector);
+  if (!existing) return;
+  if (typeof existing._close === "function") existing._close();
+  else existing.remove();
+}
+
 function confirmDialog({ title = "请确认", message = "", confirmText = "确定", cancelText = "取消", danger = false } = {}) {
   return new Promise((resolve) => {
-    document.querySelector("#confirm-dialog")?.remove();
+    closeExistingModal("#confirm-dialog");
     const mask = $(
       `<div class="modal-mask" id="confirm-dialog" role="dialog" aria-modal="true" aria-label="${escapeHtml(title)}">
         <div class="modal-card stack confirm-card">
@@ -91,6 +98,7 @@ function confirmDialog({ title = "请确认", message = "", confirmText = "确�
       if (event.key === "Enter") done(true);
     };
     document.addEventListener("keydown", onKey);
+    mask._close = () => done(false);
     mask.addEventListener("click", (event) => {
       if (event.target === mask) done(false);
     });
@@ -140,6 +148,24 @@ async function api(path, options = {}) {
     const error = new Error(friendlyHttpMessage(response.status, data));
     error.status = response.status;
     error.gateway = isGatewayStatus(response.status) || looksLikeHtml(data);
+    if (
+      response.status === 401 &&
+      state.token &&
+      !path.startsWith("/api/auth/login") &&
+      !path.startsWith("/api/auth/register")
+    ) {
+      // 令牌过期或改密后旧令牌失效：清理会话并回到登录页，避免页面反复报错。
+      document.querySelectorAll(".modal-mask").forEach((node) => {
+        if (typeof node._close === "function") node._close();
+        else node.remove();
+      });
+      localStorage.removeItem("token");
+      state.token = "";
+      state.user = null;
+      resetAppState();
+      renderAuth();
+      setError("登录已过期，请重新登录。");
+    }
     throw error;
   }
   return data;
@@ -208,14 +234,37 @@ async function boot() {
   if (state.token) {
     try {
       state.user = await api("/api/auth/me", { headers: authHeaders() });
-      await loadApp();
+    } catch (err) {
+      if (!state.token) return; // 401 已由 api() 清理并回到登录页
+      // 网络或服务异常时保留登录状态，避免临时断网把用户踢回登录页。
+      renderLoadError(err.message || "暂时无法连接服务，请检查网络后重试。");
       return;
-    } catch {
-      localStorage.removeItem("token");
-      state.token = "";
     }
+    try {
+      await loadApp();
+    } catch (err) {
+      // 401 已由 api() 处理并切回登录页；只有登录状态仍在时才显示加载失败页。
+      if (state.token) renderLoadError(err.message || "加载失败，请稍后重试。");
+    }
+    return;
   }
   renderAuth();
+}
+
+function renderLoadError(message) {
+  const app = document.getElementById("app");
+  app.innerHTML = "";
+  app.appendChild($(`
+    <div class="auth-wrap">
+      <div class="card stack">
+        <h1 class="brand">小说生成助手</h1>
+        <p class="muted auth-sub">暂时无法加载。</p>
+        <div class="error" data-error>${escapeHtml(message || "请稍后重试")}</div>
+        <button class="btn auth-submit" id="reload-app" type="button">重试</button>
+      </div>
+    </div>
+  `));
+  app.querySelector("#reload-app").addEventListener("click", () => window.location.reload());
 }
 
 function renderAuth(mode = "login") {
@@ -252,6 +301,10 @@ function renderAuth(mode = "login") {
         }
         if (password.length < 6) {
           setError("密码至少 6 位");
+          return;
+        }
+        if (new TextEncoder().encode(password).length > 72) {
+          setError("密码过长，请控制在 72 个字节以内（约 24 个汉字）");
           return;
         }
         if (password !== confirmNode.value) {
@@ -312,6 +365,7 @@ function resetAppState() {
   state.chapterHistoryPreview = "";
   state.view = "chat";
   state.settings = null;
+  state.providers = [];
   state.sidebarOpen = false;
   state.filesOpen = false;
   state.error = "";
@@ -331,7 +385,7 @@ async function loadApp() {
 }
 
 async function selectNovel(novelId, agentId = "main", rerender = true) {
-  if (!(await confirmDiscardChapterEdit())) return;
+  if (!(await confirmDiscardChapterEdit())) return false;
   resetChapterEdit();
   state.novel = state.novels.find((item) => item.id === novelId) || await api(`/api/novels/${novelId}`, { headers: authHeaders() });
   state.registries[novelId] = await api(`/api/novels/${novelId}/agents`, { headers: authHeaders() });
@@ -342,6 +396,7 @@ async function selectNovel(novelId, agentId = "main", rerender = true) {
   state.sidebarOpen = false;
   state.filesOpen = false;
   if (rerender) await renderShell();
+  return true;
 }
 
 async function renderShell() {
@@ -442,7 +497,7 @@ function renderSidebar(sidebar) {
       chaptersBtn.className = `agent-item ${state.novel && state.novel.id === novel.id && state.view === "chapters" ? "active" : ""}`;
       chaptersBtn.textContent = "章节";
       chaptersBtn.addEventListener("click", async () => {
-        await selectNovel(novel.id, state.agentId, false);
+        if (!(await selectNovel(novel.id, state.agentId, false))) return;
         state.view = "chapters";
         state.chapterPath = "";
         state.chapterHistoryOpen = false;
@@ -455,7 +510,7 @@ function renderSidebar(sidebar) {
       filesBtn.className = `agent-item ${state.novel && state.novel.id === novel.id && state.view === "files" ? "active" : ""}`;
       filesBtn.textContent = "共享资料";
       filesBtn.addEventListener("click", async () => {
-        await selectNovel(novel.id, state.agentId, false);
+        if (!(await selectNovel(novel.id, state.agentId, false))) return;
         state.view = "files";
         await renderShell();
       });
@@ -465,7 +520,7 @@ function renderSidebar(sidebar) {
       customBtn.className = `agent-item ${state.novel && state.novel.id === novel.id && state.view === "custom" ? "active" : ""}`;
       customBtn.textContent = "自建子智能体";
       customBtn.addEventListener("click", async () => {
-        await selectNovel(novel.id, state.agentId, false);
+        if (!(await selectNovel(novel.id, state.agentId, false))) return;
         state.view = "custom";
         await renderShell();
       });
@@ -516,7 +571,7 @@ function renderSidebar(sidebar) {
 }
 
 function openThemeDialog() {
-  document.querySelector("#theme-dialog")?.remove();
+  closeExistingModal("#theme-dialog");
   const activeTheme = currentTheme();
   const themeButtons = THEMES.map((item) => `<button type="button" class="tpick ${item.id === activeTheme ? "active" : ""}" data-theme-choice="${item.id}"><i style="background:${item.swatch}"></i>${escapeHtml(item.name)}</button>`).join("");
   const mask = $(
@@ -538,6 +593,7 @@ function openThemeDialog() {
     document.removeEventListener("keydown", onKey);
     mask.remove();
   };
+  mask._close = close;
   document.addEventListener("keydown", onKey);
   mask.addEventListener("click", (event) => {
     if (event.target === mask) close();
@@ -552,7 +608,7 @@ function openThemeDialog() {
 }
 
 function openPasswordDialog() {
-  document.querySelector("#password-dialog")?.remove();
+  closeExistingModal("#password-dialog");
   const mask = $(
     `<div class="modal-mask" id="password-dialog" role="dialog" aria-modal="true" aria-label="修改密码">
       <div class="modal-card stack">
@@ -576,6 +632,7 @@ function openPasswordDialog() {
     document.removeEventListener("keydown", onKey);
     mask.remove();
   };
+  mask._close = close;
   document.addEventListener("keydown", onKey);
   mask.addEventListener("click", (event) => {
     if (event.target === mask) close();
@@ -597,6 +654,10 @@ function openPasswordDialog() {
     }
     if (newPassword.length < 6) {
       showError("新密码至少 6 位");
+      return;
+    }
+    if (new TextEncoder().encode(newPassword).length > 72) {
+      showError("新密码过长，请控制在 72 个字节以内（约 24 个汉字）");
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -1087,7 +1148,8 @@ function refreshChatView(novelId, agentId) {
 
 function handleStreamEvent(key, pending, event) {
   const current = state.pendingChats[key];
-  if (!current || !event) return;
+  // 已经结束或被新一轮替换的旧连接发来的事件直接忽略。
+  if (!current || current !== pending || !event) return;
   const viewing = state.novel && state.novel.id === pending.novelId && state.agentId === pending.agentId && state.view === "chat";
   if (event.type === "snapshot") {
     if (event.turn_id) current.turnId = event.turn_id;
@@ -1175,16 +1237,16 @@ function openChatStream(novelId, agentId, key) {
         }
       }
       const current = state.pendingChats[key];
-      if (current && current.streaming) {
+      if (current === pending && pending.streaming) {
         // 连接正常关闭却没收到结束事件，改用轮询兜底。
-        current.streaming = false;
+        pending.streaming = false;
         ensurePolling();
       }
     })
     .catch(() => {
       const current = state.pendingChats[key];
-      if (current && current.streaming) {
-        current.streaming = false;
+      if (current === pending && pending.streaming) {
+        pending.streaming = false;
         ensurePolling();
       }
     });
@@ -1247,6 +1309,8 @@ async function watchCurrentChat() {
 
 async function renderChat(body) {
   const history = await api(`/api/novels/${state.novel.id}/chat/${state.agentId}`, { headers: authHeaders() });
+  // 等待接口期间页面可能已切换或重新渲染，旧容器作废时直接放弃。
+  if (!body.isConnected || !state.novel || state.view !== "chat") return;
   const key = currentChatKey();
   if (history.status === "running" && !state.pendingChats[key]) {
     const lastUser = [...(history.messages || [])].reverse().find((item) => item.role === "user");
@@ -1436,6 +1500,7 @@ function encodePath(path) {
 
 async function renderChapters(main) {
   const info = await api(`/api/novels/${state.novel.id}/chapters`, { headers: authHeaders() });
+  if (!main.isConnected) return;
   const body = main.querySelector("#chat-body");
   const actions = main.querySelector("#head-actions");
   actions.innerHTML = "";
@@ -1599,9 +1664,11 @@ async function renderChapterReader(body, info, path) {
   let rawContent = "";
   try {
     const file = await api(`/api/novels/${state.novel.id}/files/${encodePath(path)}`, { headers: authHeaders() });
+    if (!reader.isConnected) return;
     rawContent = file.content || "";
     fillMarkdown(reader, rawContent);
   } catch (err) {
+    if (!reader.isConnected) return;
     reader.textContent = err.message || "读取章节失败";
     return;
   }
@@ -1677,8 +1744,10 @@ async function renderChapterHistory(body, info, path) {
   let loadError = "";
   try {
     const data = await api(`/api/novels/${state.novel.id}/chapters/history?path=${encodeURIComponent(path)}`, { headers: authHeaders() });
+    if (!body.isConnected) return;
     versions = data.versions || [];
   } catch (err) {
+    if (!body.isConnected) return;
     loadError = err.message || "读取历史版本失败";
   }
   body.innerHTML = `
@@ -1729,12 +1798,12 @@ async function renderChapterHistory(body, info, path) {
         `/api/novels/${state.novel.id}/chapters/history/${encodeURIComponent(version.id)}?path=${encodeURIComponent(path)}`,
         { headers: authHeaders() }
       );
-      if (selected !== version) return;
+      if (selected !== version || !preview.isConnected) return;
       meta.textContent = `${version.created_at} · ${version.source_label} · ${formatNumber(version.words)} 字`;
       fillMarkdown(preview, detail.content || "");
       restoreBtn.disabled = false;
     } catch (err) {
-      if (selected !== version) return;
+      if (selected !== version || !preview.isConnected) return;
       meta.textContent = "";
       preview.innerHTML = '<p class="muted">读取历史版本失败。</p>';
       errorNode.textContent = err.message || "读取历史版本失败";
@@ -1758,6 +1827,7 @@ async function renderChapterHistory(body, info, path) {
       danger: true,
     });
     if (!second) return;
+    if (!restoreBtn.isConnected) return;
     restoreBtn.disabled = true;
     errorNode.textContent = "";
     try {
@@ -1891,6 +1961,7 @@ async function downloadChapter(chapter) {
 
 async function renderFiles(main) {
   const shared = await api(`/api/novels/${state.novel.id}/shared`, { headers: authHeaders() });
+  if (!main.isConnected) return;
   const files = Object.keys(shared.files);
   if (!files.includes(state.filePath)) state.filePath = files[0] || "大纲.md";
   const body = main.querySelector("#chat-body");
@@ -1994,7 +2065,11 @@ function renderCustom(body) {
       </div>
     </div>
   `;
-  body.querySelector("#gen-prompt").addEventListener("click", async () => {
+  const genBtn = body.querySelector("#gen-prompt");
+  genBtn.addEventListener("click", async () => {
+    if (genBtn.disabled) return;
+    genBtn.disabled = true;
+    genBtn.textContent = "生成中…";
     try {
       const result = await api(`/api/novels/${state.novel.id}/agents/generate-prompt`, {
         method: "POST",
@@ -2005,11 +2080,18 @@ function renderCustom(body) {
         }),
       });
       body.querySelector("#custom-prompt").value = result.prompt;
+      setError("");
     } catch (err) {
       setError(err.message);
+    } finally {
+      genBtn.disabled = false;
+      genBtn.textContent = "AI 生成提示词";
     }
   });
-  body.querySelector("#save-agent").addEventListener("click", async () => {
+  const saveAgentBtn = body.querySelector("#save-agent");
+  saveAgentBtn.addEventListener("click", async () => {
+    if (saveAgentBtn.disabled) return;
+    saveAgentBtn.disabled = true;
     try {
       const created = await api(`/api/novels/${state.novel.id}/agents`, {
         method: "POST",
@@ -2020,8 +2102,10 @@ function renderCustom(body) {
           prompt: body.querySelector("#custom-prompt").value.trim(),
         }),
       });
+      setError("");
       await selectNovel(state.novel.id, created.id);
     } catch (err) {
+      saveAgentBtn.disabled = false;
       setError(err.message);
     }
   });
@@ -2030,6 +2114,7 @@ function renderCustom(body) {
 
 async function renderSettings(body) {
   state.providers = await api("/api/llm/providers", { headers: authHeaders() });
+  if (!body.isConnected) return;
   const current = state.settings || {};
   const isCustomProvider = (id) => {
     const provider = state.providers.find((item) => item.id === id);
@@ -2064,8 +2149,14 @@ async function renderSettings(body) {
     fillModels(provider ? provider.models : []);
   };
   const customAddressMissing = () => {
-    if (isCustomProvider(providerSelect.value) && !body.querySelector("#base-url").value.trim()) {
+    if (!isCustomProvider(providerSelect.value)) return false;
+    const raw = body.querySelector("#base-url").value.trim();
+    if (!raw) {
       setError("请填写自定义接口地址");
+      return true;
+    }
+    if (!/^https?:\/\/[^\s/]+/i.test(raw)) {
+      setError("接口地址需以 http:// 或 https:// 开头，并填写完整域名");
       return true;
     }
     return false;
@@ -2080,6 +2171,9 @@ async function renderSettings(body) {
   const sourceHint = body.querySelector("#models-source");
   body.querySelector("#load-models").addEventListener("click", async () => {
     if (customAddressMissing()) return;
+    const loadBtn = body.querySelector("#load-models");
+    if (loadBtn.disabled) return;
+    loadBtn.disabled = true;
     try {
       const result = await api("/api/llm/models", {
         method: "POST",
@@ -2092,10 +2186,19 @@ async function renderSettings(body) {
       setError("");
     } catch (err) {
       setError(err.message);
+    } finally {
+      loadBtn.disabled = false;
     }
   });
   body.querySelector("#save-settings").addEventListener("click", async () => {
     if (customAddressMissing()) return;
+    const saveBtn = body.querySelector("#save-settings");
+    if (!body.querySelector("#model").value) {
+      setError("请先获取并选择模型");
+      return;
+    }
+    if (saveBtn.disabled) return;
+    saveBtn.disabled = true;
     try {
       state.settings = await api("/api/llm/settings", {
         method: "PUT",
@@ -2103,7 +2206,9 @@ async function renderSettings(body) {
         body: JSON.stringify(settingsPayload(body, true)),
       });
       await renderShell();
+      showToast("模型设置已保存");
     } catch (err) {
+      saveBtn.disabled = false;
       setError(err.message);
     }
   });

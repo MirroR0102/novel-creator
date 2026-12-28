@@ -196,4 +196,4 @@ def test_frontend_has_chapter_editor():
     assert "base_mtime" in script
     assert ".chapter-editor" in styles
     assert ".toast" in styles
-    assert "novel-assistant-v22" in worker
+    assert "novel-assistant-v23" in worker

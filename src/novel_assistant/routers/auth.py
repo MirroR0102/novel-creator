@@ -37,8 +37,8 @@ def _login_key(request: Request, username: str) -> str:
 @router.post("/register", response_model=UserPublic, status_code=status.HTTP_201_CREATED)
 def register(payload: RegisterRequest, request: Request, db: Session = Depends(get_db)) -> User:
     username = payload.username.strip()
-    if not username:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="用户名不能为空")
+    if len(username) < 2 or len(username) > 32:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="用户名长度需在 2 到 32 个字符之间")
     limiter: LoginRateLimiter = request.app.state.register_limiter
     key = f"register|{_client_ip(request)}"
     retry_after = limiter.retry_after(key)

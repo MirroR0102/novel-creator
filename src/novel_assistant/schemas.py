@@ -8,19 +8,53 @@ def _require_text(value: str, label: str) -> str:
     return cleaned
 
 
+# bcrypt 只接受不超过 72 字节的密码；中文一个字占 3 字节，按字符数限制会漏判。
+PASSWORD_MAX_BYTES = 72
+PASSWORD_MAX_HINT = "72 个字节（约 24 个汉字）"
+
+
+def _check_password_bytes(value: str, label: str = "密码") -> str:
+    if len(value.encode("utf-8")) > PASSWORD_MAX_BYTES:
+        raise ValueError(f"{label}过长，请控制在 {PASSWORD_MAX_HINT}以内")
+    return value
+
+
 class RegisterRequest(BaseModel):
     username: str = Field(min_length=2, max_length=32)
     password: str = Field(min_length=6, max_length=72)
+
+    @field_validator("username")
+    @classmethod
+    def _validate_username(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 2 or len(cleaned) > 32:
+            raise ValueError("用户名长度需在 2 到 32 个字符之间")
+        return cleaned
+
+    @field_validator("password")
+    @classmethod
+    def _validate_password(cls, value: str) -> str:
+        return _check_password_bytes(value)
 
 
 class LoginRequest(BaseModel):
     username: str = Field(min_length=1, max_length=32)
     password: str = Field(min_length=1, max_length=72)
 
+    @field_validator("username")
+    @classmethod
+    def _validate_username(cls, value: str) -> str:
+        return value.strip()
+
 
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(min_length=1, max_length=72)
     new_password: str = Field(min_length=6, max_length=72)
+
+    @field_validator("new_password")
+    @classmethod
+    def _validate_new_password(cls, value: str) -> str:
+        return _check_password_bytes(value, "新密码")
 
 
 class UserPublic(BaseModel):
@@ -35,6 +69,11 @@ class TokenResponse(BaseModel):
 
 class NovelCreateRequest(BaseModel):
     title: str = Field(min_length=1, max_length=200)
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, value: str) -> str:
+        return _require_text(value, "小说标题")
 
 
 class NovelPublic(BaseModel):
@@ -67,6 +106,11 @@ class LlmModelsRequest(BaseModel):
     api_key: str | None = Field(default=None, max_length=500)
     base_url: str | None = Field(default=None, max_length=500)
 
+    @field_validator("provider")
+    @classmethod
+    def _validate_provider(cls, value: str) -> str:
+        return _require_text(value, "服务商")
+
 
 class LlmModelsResponse(BaseModel):
     models: list[str]
@@ -85,6 +129,16 @@ class LlmSettingsUpdate(BaseModel):
     api_key: str | None = Field(default=None, max_length=500)
     base_url: str | None = Field(default=None, max_length=500)
     model: str = Field(min_length=1, max_length=200)
+
+    @field_validator("provider")
+    @classmethod
+    def _validate_provider(cls, value: str) -> str:
+        return _require_text(value, "服务商")
+
+    @field_validator("model")
+    @classmethod
+    def _validate_model(cls, value: str) -> str:
+        return _require_text(value, "模型")
 
 
 class LlmSettingsPublic(BaseModel):

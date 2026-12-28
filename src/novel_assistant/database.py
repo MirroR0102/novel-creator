@@ -14,6 +14,10 @@ def make_engine(db_path: Path):
     engine = create_engine(
         f"sqlite:///{db_path.as_posix()}",
         connect_args={"check_same_thread": False, "timeout": 15},
+        # 后台生成线程在模型调用期间不再占用连接；这里再留一些余量，避免多对话并发时排队。
+        pool_size=10,
+        max_overflow=20,
+        pool_timeout=30,
     )
 
     @event.listens_for(engine, "connect")

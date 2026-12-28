@@ -319,11 +319,18 @@ def complete_for_user(
 ) -> str:
     """调用用户保存的模型。传入 on_delta 时改为流式调用，每收到一段增量就回调一次。"""
     saved = ensure_llm_ready(db, fernet, user_id)
-    api_key = decrypt_text(fernet, saved.api_key_encrypted)
+    encrypted = saved.api_key_encrypted
+    base_url = saved.base_url
+    model = saved.model
+    # 只读取完配置就结束这次查询事务、把连接还给连接池：生成可能持续很久，
+    # 不能让后台线程在整个生成期间一直占着数据库连接。
+    if db is not None and db.in_transaction():
+        db.rollback()
+    api_key = decrypt_text(fernet, encrypted)
     if on_delta is None:
-        return chat_complete(saved.base_url, api_key, saved.model, messages, **kwargs)
+        return chat_complete(base_url, api_key, model, messages, **kwargs)
     parts: list[str] = []
-    for piece in chat_complete_stream(saved.base_url, api_key, saved.model, messages, **kwargs):
+    for piece in chat_complete_stream(base_url, api_key, model, messages, **kwargs):
         if piece:
             parts.append(piece)
             on_delta(piece)

@@ -92,7 +92,7 @@ def save_chapter_settings(folder: Path, target_words: int) -> dict:
     if target_words < 0 or target_words > MAX_TARGET_WORDS:
         raise WorkspaceError("目标字数需在 0 到 1000 万之间")
     path = folder / SETTINGS_FILE
-    path.write_text(json.dumps({"target_words": target_words}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(path, json.dumps({"target_words": target_words}, ensure_ascii=False, indent=2) + "\n")
     return {"target_words": target_words}
 
 
