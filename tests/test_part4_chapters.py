@@ -243,4 +243,4 @@ def test_frontend_has_chapters_view_and_auto_reload():
     assert "location.reload" in script
     assert ".progress-track" in styles
     assert ".chapter-item" in styles
-    assert "novel-assistant-v16" in worker
+    assert "novel-assistant-v17" in worker
