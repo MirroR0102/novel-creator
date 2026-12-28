@@ -67,7 +67,7 @@
 - 阶段：T1–T5 已由测试智能体验收通过；T6 部署文件与说明已完成并通过 T6-01 到 T6-05 验收，已部署到阿里云轻量应用服务器 `https://39.105.54.92/`（无域名，2026-12-28 启用 IP 地址 HTTPS 证书；T6-06、T6-08 到 T6-10 待复测）。2026-12-25 已加上删除小说与白底布局，并已推送到 GitHub。同日下午又在本地改了显示与资料页：对话和共享资料按 Markdown 渲染；电脑上共享资料为三栏只读（保留导入）；导出增加 md；主智能体调用子智能体时先写入中间回复；获取模型列表可用已保存 Key。随后按用户确认，手机窄屏的共享资料改为默认只显示正文，用顶部「文件」按钮从侧面打开竖排文件列表，不再把文件栏横排在内容上方。用户要求这部分结束后提交并推送；云服务器不改。
 - 项目 Bot：项目-小说生成助手
 - 项目群：未建（用户说只建一个 Bot）
-- 下一步：按用户确认的顺序做四部分优化（① HTTPS 已完成并部署，② 上传与账号安全已完成并部署，③ 流式输出已完成（本地，待部署），④ 章节管理），每部分完成暂停给用户看并测试。线上地址 `https://39.105.54.92/`（IP 地址证书）。Git 远程为 `https://github.com/MirroR0102/novel-creator.git`；第三部分改动尚未提交，按用户要求暂不提交推送。
+- 下一步：四部分优化（① HTTPS、② 上传与账号安全、③ 流式输出、④ 章节管理）已在本地全部完成；①②③ 已提交推送并部署到线上，④ 章节管理已完成并测试通过（本地，待用户确认后提交部署）。之后可按建议做界面样式改造（纸墨风格）或其它新功能。线上地址 `https://39.105.54.92/`（IP 地址证书）。Git 远程为 `https://github.com/MirroR0102/novel-creator.git`。
 
 ## 任务拆分
 
@@ -165,7 +165,7 @@
 - 遗留/风险：IP 证书约 6 天有效，若续期失败无主动告警可能静默过期（建议后续加到期监控）；换服务器 IP 需重签；以后改用域名仍需买域名 + ICP 备案。
 - 文档已更新（未提交）：`README.md`、`AGENT.md`、`deploy/部署说明.md`（新增 5.2 节）、`deploy/nginx-ip.conf.example`（新增）、`T6-部署到云服务器/readme.md` 与 `test.md`（T6-07 记通过；T6-06、T6-08 到 T6-10 仍待测）。
 
-### 第二部分：上传与账号安全 — 已完成（本地，未提交未部署）
+### 第二部分：上传与账号安全 — 已完成并部署（提交 213ceb9）
 
 - 上传限制：`/{novel_id}/import` 只接受 `.txt` / `.md` / `.markdown`（否则 400「只支持上传 txt、md 文本文件」）；分块读取，超过 `MAX_UPLOAD_BYTES`（10MB）立即返回 413「文件不能超过 10MB」，不再整个读入内存。前端上传控件加 `accept`，提交前校验类型和大小并提示。
 - 修改密码：新增 `POST /api/auth/change-password`（需登录，校验当前密码；新密码 6–72 位且不能与当前密码相同），成功后返回新令牌。JWT 增加 `pv` 声明（当前密码哈希的 SHA-256 前 16 位），`get_current_user` 校验 `pv` 与用户当前密码匹配——改密码后此前签发的所有旧令牌立即失效（部署后老用户需重新登录一次）。前端左下角新增「修改密码」弹窗。
@@ -177,7 +177,7 @@
 - 未做：找回密码（无邮件/短信服务）；限流为单进程内存计数，多进程/重启不共享。
 - 文档更新（未提交）：`README.md`、`AGENT.md`。本部分尚未部署到线上。
 
-### 第三部分：流式输出 — 已完成（本地，未提交未部署）
+### 第三部分：流式输出 — 已完成并部署（提交 aaa23b9）
 
 - 模型调用：`llm_client.chat_complete_stream()` 用 `stream: true` 逐段解析 SSE（`choices[0].delta.content`）；服务商忽略 stream 返回普通 JSON 时整段产出一次；400 且提示不支持 stream 时退回普通调用。`complete_for_user(..., on_delta=...)` 传入回调即走流式，不传时行为不变（既有测试的 monkeypatch 仍生效）。
 - 事件广播：新增 `stream_bus.py` 的 `StreamBroker`（进程内、线程安全）。`POST /chat` 接收后先 `open(key, turn_id)` 再启动后台线程；生成线程通过 `on_event` 发布 progress / delta / subagent / done / error；订阅者先收到带当前进度与已生成文本的 `snapshot`，通道在 done/error 时删除。
@@ -186,3 +186,12 @@
 - 前端：`app.js` 用 `fetch` + `ReadableStream` 读取 SSE（携带 Authorization 头，不走 EventSource），收到 delta 直接更新流式气泡（Markdown 渲染 + 光标），收到 subagent 立即插入中间回复气泡，done/error 后重新拉取对话记录重绘；连接失败、非 SSE 响应或 idle 时自动回退到原有 1.5 秒轮询（轮询只在没有活动流时运行）。`sw.js` 缓存 v9 → v10，`app.css` 增加 `.bubble.streaming` 光标样式。
 - 测试：新增 `tests/test_part3_stream.py`（流式分段、忽略 stream 回退、错误分类、reply 增量提取含转义/代理对/代码块/纯文本退化、broker 快照与清理、SSE 端到端含进度/子智能体/逐字/错误事件、idle、鉴权与归属、前端冒烟）；`tests/fake_llm_server.py` 支持 SSE 流式（可配分段大小与延时、可模拟忽略 stream）。全套 pytest 105 passed；真实 uvicorn 冒烟：delta 按间隔陆续到达，快照/进度/子智能体/done 事件齐全，历史最终一致。
 - 未做/说明：事件广播在进程内内存中，多 worker 或重启会丢（现有单进程 uvicorn 无影响）；页面刷新后重新订阅拿到快照继续显示；委托中的子智能体页面仍靠轮询；Nginx 线上配置无需改动（响应头已控制不缓冲）。
+- 部署与缓存说明：部署后曾出现「页面仍整段输出」——原因是浏览器旧标签页一直运行部署前加载的旧版 `app.js`（Service Worker 已在后台更新但页面不自动重载），服务器日志只有 1.5 秒轮询、没有 `/stream` 请求；用户关闭标签页重开后流式生效。第四部分已在 `boot()` 增加 `controllerchange` 监听（已有 controller 时新版本接管后自动刷新一次）。
+
+### 第四部分：章节管理 — 已完成（本地，待提交部署）
+
+- 后端新增 `chapters.py`：`count_words`（中文按字、连续英文/数字按一个词，忽略空白标点）、章节号解析（`第12章`、`第一章`、`第二十三章`、`第一百零三章`）、章节列表（扫描 `章节/*.md`，排除 `目录.md`，按章节号自然排序，返回标题、字数、更新时间、路径）、目标字数读写（`写作设置.json`，0–1000 万）、`next_chapter_prompt`。
+- 新接口：`GET /api/novels/{novel_id}/chapters`（列表 + 总字数 + 目标字数 + 下一章编号）；`PUT /api/novels/{novel_id}/chapters/settings`（保存目标字数）；`POST /api/novels/{novel_id}/chapters/next`（让「分章节写作」子智能体续写下一章，复用 `prepare_chat_turn` + 后台线程 + SSE 事件通道，返回 202 与 chapter/filename/message；该智能体正在生成时返回 409）。`routers/novels.py` 抽出 `_start_turn` 复用聊天与续写逻辑。
+- 前端：左侧小说下新增「章节」入口；章节页显示写作进度条（总字数 / 目标字数、完成百分比、距目标还差多少、章节数）、目标字数设置表单、章节列表（标题、文件名、字数、更新时间）；点章节进入只读阅读页并可下载本章 txt；「续写第 N 章」按钮调用续写接口后自动切到「分章节写作」智能体对话页并接入 SSE 逐字显示。`sw.js` 缓存 v10 → v11；`boot()` 增加 `controllerchange` 自动刷新；`app.css` 增加章节页样式（`.progress-card` / `.progress-track` / `.chapter-item` 等）。
+- 测试：新增 `tests/test_part4_chapters.py`（字数统计、章节号解析、空小说、排序/标题/字数/排除目录、目标字数校验与持久化、续写下一章写入 `章节/第2章.md`、忙碌时 409、登录与归属、前端冒烟）；`fake_llm_server.py` 的分章节写作回复改为从用户话里解析 `第N章`。全套 pytest 114 passed；真实 uvicorn 冒烟：设置目标、续写返回 202、SSE 收到 snapshot/delta/done、章节列表与字数正确。
+- 说明：章节写作仍由模型通过 `writes` 写 `章节/某章.md` 完成；若模型不按要求的文件名写，章节列表会按实际文件显示，下次「续写第 N 章」按已解析的最大章节号 +1。

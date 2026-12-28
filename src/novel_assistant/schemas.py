@@ -125,3 +125,31 @@ class CustomAgentCreate(BaseModel):
     role: str = Field(min_length=1, max_length=200)
     prompt: str = Field(min_length=1, max_length=8000)
     id: str | None = Field(default=None, max_length=50)
+
+
+class ChapterItem(BaseModel):
+    name: str
+    path: str
+    title: str
+    number: int | None = None
+    words: int
+    updated_at: str
+
+
+class ChapterListPublic(BaseModel):
+    chapters: list[ChapterItem]
+    count: int
+    total_words: int
+    target_words: int = 0
+    next_number: int = 1
+    next_title: str = "第1章"
+
+
+class ChapterSettingsUpdate(BaseModel):
+    target_words: int = Field(ge=0, le=10_000_000)
+
+
+class ChapterContinueResponse(ChatResponse):
+    chapter: str
+    filename: str
+    message: str

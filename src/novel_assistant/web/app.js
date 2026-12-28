@@ -7,6 +7,7 @@ const state = {
   novel: null,
   agentId: "main",
   filePath: "大纲.md",
+  chapterPath: "",
   view: "chat",
   settings: null,
   providers: [],
@@ -73,6 +74,14 @@ function setError(message) {
 
 async function boot() {
   if ("serviceWorker" in navigator) {
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    let refreshing = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      // 新版前端资源接管后自动刷新一次，避免旧标签页继续运行旧代码。
+      if (!hadController || refreshing) return;
+      refreshing = true;
+      window.location.reload();
+    });
     navigator.serviceWorker.register("/sw.js").catch(() => {});
   }
   if (state.token) {
@@ -148,6 +157,7 @@ async function selectNovel(novelId, agentId = "main", rerender = true) {
   state.registries[novelId] = await api(`/api/novels/${novelId}/agents`, { headers: authHeaders() });
   state.expandedId = novelId;
   state.agentId = agentId;
+  state.chapterPath = "";
   state.view = "chat";
   state.sidebarOpen = false;
   state.filesOpen = false;
@@ -237,6 +247,16 @@ function renderSidebar(sidebar) {
         btn.addEventListener("click", () => selectNovel(novel.id, agent.id));
         sub.appendChild(btn);
       });
+      const chaptersBtn = document.createElement("button");
+      chaptersBtn.className = `agent-item ${state.novel && state.novel.id === novel.id && state.view === "chapters" ? "active" : ""}`;
+      chaptersBtn.textContent = "章节";
+      chaptersBtn.addEventListener("click", async () => {
+        await selectNovel(novel.id, state.agentId, false);
+        state.view = "chapters";
+        state.chapterPath = "";
+        await renderShell();
+      });
+      sub.appendChild(chaptersBtn);
       const filesBtn = document.createElement("button");
       filesBtn.className = `agent-item ${state.novel && state.novel.id === novel.id && state.view === "files" ? "active" : ""}`;
       filesBtn.textContent = "共享资料";
@@ -439,6 +459,7 @@ async function renderMain(main) {
   if (state.view === "settings") await renderSettings(main.querySelector("#chat-body"));
   else if (!state.novel) main.querySelector("#chat-body").innerHTML = `<div class="empty">先在左侧新建或选择一本小说。</div>`;
   else if (state.view === "files") await renderFiles(main);
+  else if (state.view === "chapters") await renderChapters(main);
   else if (state.view === "custom") renderCustom(main.querySelector("#chat-body"));
   else await renderChat(main.querySelector("#chat-body"));
 }
@@ -446,6 +467,7 @@ async function renderMain(main) {
 function currentTitle() {
   if (state.view === "settings") return "模型设置";
   if (!state.novel) return "选择一个智能体";
+  if (state.view === "chapters") return `${state.novel.title} · 章节`;
   if (state.view === "files") return `${state.novel.title} · 共享资料`;
   if (state.view === "custom") return `${state.novel.title} · 自建子智能体`;
   const registry = state.registries[state.novel.id] || { agents: [] };
@@ -966,6 +988,174 @@ async function sendChat() {
       if (again && !again.value) again.value = message;
     }
   }
+}
+
+function formatNumber(value) {
+  return Number(value || 0).toLocaleString("zh-CN");
+}
+
+function encodePath(path) {
+  return String(path || "").split("/").map(encodeURIComponent).join("/");
+}
+
+async function renderChapters(main) {
+  const info = await api(`/api/novels/${state.novel.id}/chapters`, { headers: authHeaders() });
+  const body = main.querySelector("#chat-body");
+  const actions = main.querySelector("#head-actions");
+  actions.innerHTML = "";
+  if (state.chapterPath) {
+    await renderChapterReader(body, info, state.chapterPath);
+    return;
+  }
+  const target = info.target_words || 0;
+  const percent = target > 0 ? Math.min(100, Math.round((info.total_words / target) * 100)) : 0;
+  const progressText = target > 0
+    ? `${formatNumber(info.total_words)} / ${formatNumber(target)} 字`
+    : `${formatNumber(info.total_words)} 字`;
+  body.innerHTML = `
+    <div class="panel-page chapters-page">
+      <section class="progress-card">
+        <div class="progress-head">
+          <div class="progress-title">写作进度</div>
+          <div class="progress-num" id="progress-num">${progressText}</div>
+        </div>
+        <div class="progress-track"><div class="progress-fill" id="progress-fill" style="width:${percent}%"></div></div>
+        <div class="progress-meta muted">
+          ${target > 0 ? `已完成 ${percent}%，共 ${info.count} 章，距目标还差 ${formatNumber(Math.max(0, target - info.total_words))} 字` : `共 ${info.count} 章，设置目标字数后可查看完成进度`}
+        </div>
+        <form class="target-form row" id="target-form">
+          <label class="inline-label">目标字数
+            <input id="target-words" type="number" min="0" max="10000000" step="1000" value="${target || ""}" placeholder="例如 100000" />
+          </label>
+          <button class="btn secondary" type="submit">保存目标</button>
+        </form>
+      </section>
+      <div class="chapters-actions row">
+        <button class="btn" id="continue-next" type="button">续写${escapeHtml(info.next_title)}</button>
+        <span class="muted">由「分章节写作」智能体按大纲续写，写完后回到这里查看。</span>
+      </div>
+      <div class="chapter-list" id="chapter-list"></div>
+    </div>
+  `;
+  const list = body.querySelector("#chapter-list");
+  if (!info.chapters.length) {
+    list.innerHTML = `<div class="empty chapter-empty">还没有章节。点击上方「续写${escapeHtml(info.next_title)}」让写作智能体开始写第一章，或在对话里让主智能体安排分章节写作。</div>`;
+  } else {
+    info.chapters.forEach((chapter) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "chapter-item";
+      btn.innerHTML = `
+        <span class="chapter-item-main">
+          <span class="chapter-item-title">${escapeHtml(chapter.title)}</span>
+          <span class="chapter-item-meta">${escapeHtml(chapter.name)} · ${formatNumber(chapter.words)} 字 · ${escapeHtml(chapter.updated_at)}</span>
+        </span>
+        <span class="chapter-item-arrow">›</span>
+      `;
+      btn.addEventListener("click", async () => {
+        state.chapterPath = chapter.path;
+        await renderShell();
+      });
+      list.appendChild(btn);
+    });
+  }
+  body.querySelector("#target-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const raw = body.querySelector("#target-words").value.trim();
+    const value = raw === "" ? 0 : Number(raw);
+    if (!Number.isInteger(value) || value < 0 || value > 10000000) {
+      setError("目标字数需为 0 到 10000000 之间的整数");
+      return;
+    }
+    try {
+      await api(`/api/novels/${state.novel.id}/chapters/settings`, {
+        method: "PUT",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ target_words: value }),
+      });
+      setError("");
+      await renderShell();
+    } catch (err) {
+      setError(err.message);
+    }
+  });
+  const continueBtn = body.querySelector("#continue-next");
+  continueBtn.addEventListener("click", async () => {
+    continueBtn.disabled = true;
+    try {
+      const result = await api(`/api/novels/${state.novel.id}/chapters/next`, {
+        method: "POST",
+        headers: authHeaders(),
+      });
+      const novelId = state.novel.id;
+      const agentId = result.agent_id || "chapters";
+      const key = chatKey(novelId, agentId);
+      state.agentId = agentId;
+      state.view = "chat";
+      state.chapterPath = "";
+      state.pendingChats[key] = {
+        novelId,
+        agentId,
+        message: result.message || "",
+        turnId: result.turn_id || "",
+        progress: `正在续写${result.chapter || "下一章"}…`,
+        notice: "",
+        streamText: "",
+      };
+      await renderShell();
+      openChatStream(novelId, agentId, key);
+      ensurePolling();
+    } catch (err) {
+      continueBtn.disabled = false;
+      setError(err.message);
+    }
+  });
+}
+
+async function renderChapterReader(body, info, path) {
+  const chapter = (info.chapters || []).find((item) => item.path === path);
+  body.innerHTML = `
+    <div class="panel-page chapters-page">
+      <div class="chapter-reader-head row">
+        <button class="btn secondary" id="back-chapters" type="button">← 返回章节列表</button>
+        <button class="btn ghost" id="download-chapter" type="button">下载本章</button>
+      </div>
+      <article class="file-article md-body" id="chapter-reader">正在读取…</article>
+    </div>
+  `;
+  body.querySelector("#back-chapters").addEventListener("click", async () => {
+    state.chapterPath = "";
+    await renderShell();
+  });
+  const downloadBtn = body.querySelector("#download-chapter");
+  const reader = body.querySelector("#chapter-reader");
+  if (!chapter) {
+    reader.textContent = "章节不存在或已被删除。";
+    downloadBtn.disabled = true;
+    return;
+  }
+  downloadBtn.addEventListener("click", () => downloadChapter(chapter));
+  try {
+    const file = await api(`/api/novels/${state.novel.id}/files/${encodePath(path)}`, { headers: authHeaders() });
+    fillMarkdown(reader, file.content || "");
+  } catch (err) {
+    reader.textContent = err.message || "读取章节失败";
+  }
+}
+
+async function downloadChapter(chapter) {
+  const response = await fetch(`/api/novels/${state.novel.id}/export?format=txt&part=${encodeURIComponent(chapter.path)}`, { headers: authHeaders() });
+  if (!response.ok) {
+    setError("导出失败");
+    return;
+  }
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `${state.novel.title} · ${chapter.name}.txt`;
+  link.click();
+  URL.revokeObjectURL(url);
 }
 
 async function renderFiles(main) {

@@ -11,6 +11,7 @@ from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from novel_assistant.chapters import list_chapters, next_chapter_prompt, save_chapter_settings
 from novel_assistant.conversations import load_history, load_status
 from novel_assistant.deps import get_current_user, get_db
 from novel_assistant.export_files import build_docx, build_md, build_txt, decode_upload
@@ -19,6 +20,9 @@ from novel_assistant.models import Novel, User
 from novel_assistant.orchestrator import ChatBusyError, generate_agent_prompt, prepare_chat_turn, start_chat_turn_in_background
 from novel_assistant.stream_bus import stream_key
 from novel_assistant.schemas import (
+    ChapterContinueResponse,
+    ChapterListPublic,
+    ChapterSettingsUpdate,
     ChatHistoryPublic,
     ChatRequest,
     ChatResponse,
@@ -106,6 +110,39 @@ def _make_agent_id(raw: str | None, name: str) -> str:
             return cleaned
     slug = re.sub(r"[^a-zA-Z0-9_-]", "", name)
     return slug or f"custom_{uuid4().hex[:8]}"
+
+
+def _start_turn(
+    request: Request,
+    current_user: User,
+    db: Session,
+    folder: Path,
+    agent_id: str,
+    message: str,
+) -> str:
+    """接收一轮生成：写入用户消息、打开事件通道并启动后台线程。"""
+    turn_id = prepare_chat_turn(
+        folder=folder,
+        agent_id=agent_id,
+        message=message,
+        db=db,
+        fernet=request.app.state.fernet,
+        user_id=current_user.id,
+    )
+    broker = request.app.state.stream_broker
+    key = stream_key(folder, agent_id)
+    broker.open(key, turn_id)
+    start_chat_turn_in_background(
+        session_factory=request.app.state.session_factory,
+        folder=folder,
+        agent_id=agent_id,
+        message=message,
+        turn_id=turn_id,
+        fernet=request.app.state.fernet,
+        user_id=current_user.id,
+        on_event=lambda event: broker.publish(key, event),
+    )
+    return turn_id
 
 
 @router.get("", response_model=list[NovelPublic])
@@ -290,33 +327,13 @@ def chat(
     message = payload.message.strip()
     folder = _folder(request, current_user, novel)
     try:
-        turn_id = prepare_chat_turn(
-            folder=folder,
-            agent_id=agent_id,
-            message=message,
-            db=db,
-            fernet=request.app.state.fernet,
-            user_id=current_user.id,
-        )
+        turn_id = _start_turn(request, current_user, db, folder, agent_id, message)
     except ChatBusyError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message) from None
     except LlmError as exc:
         _raise_llm(exc)
     except WorkspaceError as exc:
         _raise_workspace(exc)
-    broker = request.app.state.stream_broker
-    key = stream_key(folder, agent_id)
-    broker.open(key, turn_id)
-    start_chat_turn_in_background(
-        session_factory=request.app.state.session_factory,
-        folder=folder,
-        agent_id=agent_id,
-        message=message,
-        turn_id=turn_id,
-        fernet=request.app.state.fernet,
-        user_id=current_user.id,
-        on_event=lambda event: broker.publish(key, event),
-    )
     return ChatResponse(agent_id=agent_id, reply="", invoked_agents=[], turn_id=turn_id, accepted=True, status="running")
 
 
@@ -397,6 +414,71 @@ def chat_history(
         progress=current["progress"],
         turn_id=current["turn_id"],
         error=current["error"],
+    )
+
+
+@router.get("/{novel_id}/chapters", response_model=ChapterListPublic)
+def get_chapters(
+    novel_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        return list_chapters(_folder(request, current_user, novel))
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    raise HTTPException(status_code=500, detail="无法读取章节")
+
+
+@router.put("/{novel_id}/chapters/settings")
+def update_chapter_settings(
+    novel_id: str,
+    payload: ChapterSettingsUpdate,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        return save_chapter_settings(_folder(request, current_user, novel), payload.target_words)
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    raise HTTPException(status_code=500, detail="无法保存写作设置")
+
+
+@router.post("/{novel_id}/chapters/next", response_model=ChapterContinueResponse, status_code=status.HTTP_202_ACCEPTED)
+def continue_next_chapter(
+    novel_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ChapterContinueResponse:
+    """让「分章节写作」子智能体按大纲续写下一章。"""
+    novel = _owned_novel(novel_id, current_user, db)
+    folder = _folder(request, current_user, novel)
+    try:
+        info = list_chapters(folder)
+        message = next_chapter_prompt(info)
+        turn_id = _start_turn(request, current_user, db, folder, "chapters", message)
+    except ChatBusyError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message) from None
+    except LlmError as exc:
+        _raise_llm(exc)
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    chapter = info["next_title"]
+    return ChapterContinueResponse(
+        agent_id="chapters",
+        reply="",
+        invoked_agents=[],
+        turn_id=turn_id,
+        accepted=True,
+        status="running",
+        chapter=chapter,
+        filename=f"章节/{chapter}.md",
+        message=message,
     )
 
 

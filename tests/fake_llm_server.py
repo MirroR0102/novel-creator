@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -180,7 +181,14 @@ def _fake_reply(messages: list[dict[str, Any]]) -> str:
         )
     if "你是「分章节写作」" in system:
         name = "苏晚" if "苏晚" in joined else "林夏"
-        chapter = "第二章" if "第二章" in user_text or "续写" in user_text else "第一章"
+        spoken = user_text.split("用户说：")[-1] if "用户说：" in user_text else user_text
+        match = re.search(r"第([0-9一二三四五六七八九十百两]+)章", spoken)
+        if match:
+            chapter = f"第{match.group(1)}章"
+        elif "续写" in spoken:
+            chapter = "第二章"
+        else:
+            chapter = "第一章"
         path = f"章节/{chapter}.md"
         return json.dumps(
             {
