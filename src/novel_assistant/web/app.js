@@ -26,6 +26,39 @@ const state = {
   viewWatchSignature: "",
 };
 
+const THEME_KEY = "theme";
+const THEMES = [
+  { id: "clear", name: "清冷", swatch: "#2f5f7a", color: "#f6f8fa" },
+  { id: "warm", name: "暖纸", swatch: "#9c3f2f", color: "#f7f2e8" },
+  { id: "forest", name: "森绿", swatch: "#2f6b52", color: "#f1f6f2" },
+  { id: "dusk", name: "暮紫", swatch: "#5b4b8a", color: "#f4f2f8" },
+  { id: "rose", name: "蔷薇", swatch: "#a34862", color: "#fbf2f4" },
+  { id: "night", name: "深夜", swatch: "#10161d", color: "#10161d" },
+];
+const GEAR_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1.08z"/></svg>';
+
+function normalizeTheme(id) {
+  return THEMES.some((item) => item.id === id) ? id : "clear";
+}
+
+function currentTheme() {
+  return normalizeTheme(document.documentElement.dataset.theme);
+}
+
+function applyTheme(id) {
+  const theme = normalizeTheme(id);
+  document.documentElement.dataset.theme = theme;
+  try {
+    localStorage.setItem(THEME_KEY, theme);
+  } catch {
+    // 隐私模式下存不了时只影响下次打开是否记住，不影响当前切换。
+  }
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", (THEMES.find((item) => item.id === theme) || THEMES[0]).color);
+}
+
+applyTheme(localStorage.getItem(THEME_KEY) || "clear");
+
 const $ = (html) => {
   const box = document.createElement("div");
   box.innerHTML = html.trim();
@@ -113,7 +146,27 @@ function setError(message) {
   if (node) node.textContent = state.error;
 }
 
+function closeGearMenu() {
+  const menu = document.querySelector("#gear-menu");
+  if (!menu || menu.hidden) return;
+  menu.hidden = true;
+  const button = document.querySelector("#open-menu");
+  if (button) {
+    button.classList.remove("active");
+    button.setAttribute("aria-expanded", "false");
+  }
+}
+
 async function boot() {
+  document.addEventListener("click", (event) => {
+    const menu = document.querySelector("#gear-menu");
+    if (!menu || menu.hidden) return;
+    if (event.target.closest && event.target.closest(".sidebar-foot")) return;
+    closeGearMenu();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeGearMenu();
+  });
   window.addEventListener("beforeunload", (event) => {
     if (!chapterEditDirty()) return;
     event.preventDefault();
@@ -146,28 +199,43 @@ async function boot() {
 function renderAuth(mode = "login") {
   const app = document.getElementById("app");
   app.innerHTML = "";
+  const registering = mode === "register";
   app.appendChild($(`
     <div class="auth-wrap">
       <div class="card stack">
         <h1 class="brand">小说生成助手</h1>
-        <p class="muted">登录后从左侧选择小说智能体，再和主智能体或子智能体对话。</p>
-        <div class="row">
-          <button class="btn ${mode === "login" ? "" : "secondary"}" data-mode="login">登录</button>
-          <button class="btn ${mode === "register" ? "" : "secondary"}" data-mode="register">注册</button>
+        <p class="muted auth-sub">写下你的故事。</p>
+        <div class="auth-switch" role="tablist" aria-label="登录或注册">
+          <button class="auth-tab ${registering ? "" : "active"}" data-mode="login" type="button" role="tab" aria-selected="${registering ? "false" : "true"}">登录</button>
+          <button class="auth-tab ${registering ? "active" : ""}" data-mode="register" type="button" role="tab" aria-selected="${registering ? "true" : "false"}">注册</button>
         </div>
-        <label>用户名<input id="username" autocomplete="username" /></label>
-        <label>密码<input id="password" type="password" autocomplete="${mode === "login" ? "current-password" : "new-password"}" /></label>
-        <button class="btn" id="submit">${mode === "login" ? "登录" : "注册并登录"}</button>
+        <label>用户名<input id="username" autocomplete="username" placeholder="请输入用户名" /></label>
+        <label>密码<input id="password" type="password" autocomplete="${registering ? "new-password" : "current-password"}" placeholder="${registering ? "至少 6 位" : "请输入密码"}" /></label>
+        ${registering ? '<label>确认密码<input id="password-confirm" type="password" autocomplete="new-password" placeholder="请再次输入密码" /></label>' : ""}
+        <button class="btn auth-submit" id="submit" type="button">${registering ? "注册并登录" : "登录"}</button>
         <div class="error" data-error></div>
       </div>
     </div>
   `));
   app.querySelectorAll("[data-mode]").forEach((btn) => btn.addEventListener("click", () => renderAuth(btn.dataset.mode)));
-  app.querySelector("#submit").addEventListener("click", async () => {
+  const submit = async () => {
     try {
       const username = app.querySelector("#username").value.trim();
       const password = app.querySelector("#password").value;
-      if (mode === "register") {
+      if (registering) {
+        const confirmNode = app.querySelector("#password-confirm");
+        if (!username || !password || !confirmNode.value) {
+          setError("请填写用户名、密码和确认密码");
+          return;
+        }
+        if (password.length < 6) {
+          setError("密码至少 6 位");
+          return;
+        }
+        if (password !== confirmNode.value) {
+          setError("两次输入的密码不一致");
+          return;
+        }
         await api("/api/auth/register", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -186,6 +254,15 @@ function renderAuth(mode = "login") {
     } catch (err) {
       setError(err.message);
     }
+  };
+  app.querySelector("#submit").addEventListener("click", submit);
+  app.querySelectorAll("input").forEach((input) => {
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        submit();
+      }
+    });
   });
 }
 
@@ -242,17 +319,23 @@ function renderSidebar(sidebar) {
   sidebar.innerHTML = `
     <div class="sidebar-head">
       <h1>小说生成助手</h1>
-      <button class="btn ghost" id="logout">退出</button>
     </div>
     <div class="novel-create">
       <input id="new-title" placeholder="新小说标题" />
-      <button class="btn" id="create-novel">新建</button>
+      <button class="btn secondary small" id="create-novel" type="button">新建</button>
     </div>
     <div class="agent-tree" id="agent-tree"></div>
     <div class="sidebar-foot">
-      <button class="side-link" id="open-settings">模型设置</button>
-      <button class="side-link" id="open-password">修改密码</button>
-      <div class="muted" style="padding:0 12px 6px">${escapeHtml(state.user.username)}</div>
+      <div class="gear-menu" id="gear-menu" hidden>
+        <button class="gear-item" id="open-settings" type="button">模型设置</button>
+        <button class="gear-item" id="open-password" type="button">修改密码</button>
+        <div class="gear-sep"></div>
+        <button class="gear-item danger" id="logout" type="button">退出</button>
+      </div>
+      <div class="acct-row">
+        <span class="acct-name">${escapeHtml(state.user.username)}</span>
+        <button class="gear-btn" id="open-menu" type="button" aria-label="设置菜单" aria-haspopup="true" aria-expanded="false">${GEAR_ICON}</button>
+      </div>
     </div>
   `;
   const tree = sidebar.querySelector("#agent-tree");
@@ -266,7 +349,7 @@ function renderSidebar(sidebar) {
     const row = document.createElement("div");
     row.className = "novel-row";
     row.appendChild($(`
-      <button class="novel-toggle ${open ? "open" : ""}" data-novel="${novel.id}">
+      <button class="novel-toggle ${open ? "open" : ""}" data-novel="${novel.id}" type="button">
         <span>${escapeHtml(novel.title)}</span>
         <span>${open ? "▾" : "▸"}</span>
       </button>
@@ -286,16 +369,20 @@ function renderSidebar(sidebar) {
     const sub = document.createElement("div");
     sub.className = `sub-list ${open ? "open" : ""}`;
     if (open) {
+      sub.appendChild($('<div class="group-label">对话</div>'));
       const registry = state.registries[novel.id] || { agents: [] };
       const agents = [{ id: "main", name: "主智能体" }, ...(registry.agents || [])];
       agents.forEach((agent) => {
         const btn = document.createElement("button");
+        btn.type = "button";
         btn.className = `agent-item ${state.novel && state.novel.id === novel.id && state.agentId === agent.id && state.view === "chat" ? "active" : ""}`;
         btn.textContent = agent.name;
         btn.addEventListener("click", () => selectNovel(novel.id, agent.id));
         sub.appendChild(btn);
       });
+      sub.appendChild($('<div class="group-label">页面</div>'));
       const chaptersBtn = document.createElement("button");
+      chaptersBtn.type = "button";
       chaptersBtn.className = `agent-item ${state.novel && state.novel.id === novel.id && state.view === "chapters" ? "active" : ""}`;
       chaptersBtn.textContent = "章节";
       chaptersBtn.addEventListener("click", async () => {
@@ -308,6 +395,7 @@ function renderSidebar(sidebar) {
       });
       sub.appendChild(chaptersBtn);
       const filesBtn = document.createElement("button");
+      filesBtn.type = "button";
       filesBtn.className = `agent-item ${state.novel && state.novel.id === novel.id && state.view === "files" ? "active" : ""}`;
       filesBtn.textContent = "共享资料";
       filesBtn.addEventListener("click", async () => {
@@ -317,6 +405,7 @@ function renderSidebar(sidebar) {
       });
       sub.appendChild(filesBtn);
       const customBtn = document.createElement("button");
+      customBtn.type = "button";
       customBtn.className = `agent-item ${state.novel && state.novel.id === novel.id && state.view === "custom" ? "active" : ""}`;
       customBtn.textContent = "自建子智能体";
       customBtn.addEventListener("click", async () => {
@@ -340,8 +429,18 @@ function renderSidebar(sidebar) {
       await selectNovel(novelId, "main");
     });
   });
+  const menu = sidebar.querySelector("#gear-menu");
+  const menuBtn = sidebar.querySelector("#open-menu");
+  menuBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const opening = menu.hidden;
+    menu.hidden = !opening;
+    menuBtn.classList.toggle("active", opening);
+    menuBtn.setAttribute("aria-expanded", String(opening));
+  });
   sidebar.querySelector("#logout").addEventListener("click", async () => {
     if (!(await confirmDiscardChapterEdit())) return;
+    closeGearMenu();
     resetChapterEdit();
     localStorage.removeItem("token");
     state.token = "";
@@ -350,15 +449,18 @@ function renderSidebar(sidebar) {
   sidebar.querySelector("#create-novel").addEventListener("click", createNovel);
   sidebar.querySelector("#open-settings").addEventListener("click", async () => {
     if (!(await confirmDiscardChapterEdit())) return;
+    closeGearMenu();
     resetChapterEdit();
     state.view = "settings";
     state.sidebarOpen = false;
     state.filesOpen = false;
     await renderShell();
   });
-  sidebar.querySelector("#open-password").addEventListener("click", openPasswordDialog);
+  sidebar.querySelector("#open-password").addEventListener("click", () => {
+    closeGearMenu();
+    openPasswordDialog();
+  });
 }
-
 
 function openPasswordDialog() {
   document.querySelector("#password-dialog")?.remove();
@@ -370,9 +472,9 @@ function openPasswordDialog() {
         <label>新密码<input id="pw-new" type="password" autocomplete="new-password" placeholder="至少 6 位" /></label>
         <label>确认新密码<input id="pw-confirm" type="password" autocomplete="new-password" /></label>
         <div class="error" data-pw-error></div>
-        <div class="row">
-          <button class="btn" id="pw-save" type="button">保存</button>
+        <div class="row modal-actions">
           <button class="btn secondary" id="pw-cancel" type="button">取消</button>
+          <button class="btn" id="pw-save" type="button">保存</button>
         </div>
       </div>
     </div>`
@@ -417,7 +519,7 @@ function openPasswordDialog() {
       mask.querySelector(".modal-card").innerHTML = `
         <h3>修改密码</h3>
         <p class="muted">密码已修改，其他设备上的登录已失效。</p>
-        <div class="row"><button class="btn" id="pw-done" type="button">知道了</button></div>
+        <div class="row modal-actions"><button class="btn" id="pw-done" type="button">知道了</button></div>
       `;
       mask.querySelector("#pw-done").addEventListener("click", close);
     } catch (err) {
@@ -479,13 +581,16 @@ async function createNovel() {
 }
 
 async function renderMain(main) {
-  const title = currentTitle();
+  const parts = titleParts();
   main.innerHTML = `
     <div class="chat-head${state.view === "files" && state.novel ? " files-head" : ""}">
       <div class="row head-left">
-        <button class="btn ghost mobile-bar" id="open-sidebar">智能体</button>
+        <button class="btn ghost mobile-bar" id="open-sidebar" type="button">智能体</button>
         ${state.view === "files" && state.novel ? '<button class="btn ghost files-toggle" id="open-files" type="button">文件</button>' : ""}
-        <h2>${escapeHtml(title)}</h2>
+        <div class="head-titles">
+          ${parts.crumb ? `<div class="head-crumb">${escapeHtml(parts.crumb)}</div>` : ""}
+          <h2>${escapeHtml(parts.title)}</h2>
+        </div>
       </div>
       <div class="row" id="head-actions"></div>
     </div>
@@ -493,7 +598,10 @@ async function renderMain(main) {
     <div class="composer-wrap ${state.view === "chat" ? "" : "hidden"}" id="composer-wrap">
       <div class="composer">
         <textarea id="chat-input" placeholder="输入你想说的话"></textarea>
-        <button class="btn" id="send-chat">发送</button>
+        <div class="composer-foot">
+          <span class="composer-hint">Enter 发送 · Shift+Enter 换行</span>
+          <button class="btn" id="send-chat" type="button">发送</button>
+        </div>
       </div>
     </div>
     <div class="composer-wrap">
@@ -524,15 +632,21 @@ async function renderMain(main) {
   else await renderChat(main.querySelector("#chat-body"));
 }
 
-function currentTitle() {
-  if (state.view === "settings") return "模型设置";
-  if (!state.novel) return "选择一个智能体";
-  if (state.view === "chapters") return `${state.novel.title} · 章节`;
-  if (state.view === "files") return `${state.novel.title} · 共享资料`;
-  if (state.view === "custom") return `${state.novel.title} · 自建子智能体`;
+function titleParts() {
+  if (state.view === "settings") return { crumb: "", title: "模型设置" };
+  if (!state.novel) return { crumb: "", title: "选择一个智能体" };
+  const novelTitle = state.novel.title;
+  if (state.view === "chapters") return { crumb: novelTitle, title: "章节" };
+  if (state.view === "files") return { crumb: novelTitle, title: "共享资料" };
+  if (state.view === "custom") return { crumb: novelTitle, title: "自建子智能体" };
   const registry = state.registries[state.novel.id] || { agents: [] };
   const agent = state.agentId === "main" ? "主智能体" : ((registry.agents || []).find((item) => item.id === state.agentId) || {}).name;
-  return `${state.novel.title} · ${agent || "智能体"}`;
+  return { crumb: novelTitle, title: agent || "智能体" };
+}
+
+function currentTitle() {
+  const parts = titleParts();
+  return [parts.crumb, parts.title].filter(Boolean).join(" · ");
 }
 
 function chatKey(novelId, agentId) {
@@ -1073,6 +1187,7 @@ async function renderChapters(main) {
     }
     return;
   }
+  actions.innerHTML = `<button class="btn" id="continue-next" type="button">续写${escapeHtml(info.next_title)}</button>`;
   const target = info.target_words || 0;
   const percent = target > 0 ? Math.min(100, Math.round((info.total_words / target) * 100)) : 0;
   const progressText = target > 0
@@ -1086,18 +1201,20 @@ async function renderChapters(main) {
           <div class="progress-num" id="progress-num">${progressText}</div>
         </div>
         <div class="progress-track"><div class="progress-fill" id="progress-fill" style="width:${percent}%"></div></div>
-        <div class="progress-meta muted">
-          ${target > 0 ? `已完成 ${percent}%，共 ${info.count} 章，距目标还差 ${formatNumber(Math.max(0, target - info.total_words))} 字` : `共 ${info.count} 章，设置目标字数后可查看完成进度`}
+        <div class="progress-bottom">
+          <div class="progress-meta muted">
+            ${target > 0 ? `已完成 ${percent}%，共 ${info.count} 章，距目标还差 ${formatNumber(Math.max(0, target - info.total_words))} 字` : `共 ${info.count} 章，设置目标字数后可查看完成进度`}
+          </div>
+          <form class="target-form" id="target-form">
+            <label class="inline-label">目标字数
+              <input id="target-words" type="number" min="0" max="10000000" step="1000" value="${target || ""}" placeholder="例如 100000" />
+            </label>
+            <button class="btn secondary" type="submit">保存目标</button>
+          </form>
         </div>
-        <form class="target-form row" id="target-form">
-          <label class="inline-label">目标字数
-            <input id="target-words" type="number" min="0" max="10000000" step="1000" value="${target || ""}" placeholder="例如 100000" />
-          </label>
-          <button class="btn secondary" type="submit">保存目标</button>
-        </form>
       </section>
-      <div class="chapters-actions row">
-        <button class="btn" id="continue-next" type="button">续写${escapeHtml(info.next_title)}</button>
+      <div class="list-title">
+        <span>章节 · 共 ${info.count} 章</span>
         <span class="muted">由「分章节写作」智能体按大纲续写，写完后回到这里查看。</span>
       </div>
       <div class="chapter-list" id="chapter-list"></div>
@@ -1105,7 +1222,7 @@ async function renderChapters(main) {
   `;
   const list = body.querySelector("#chapter-list");
   if (!info.chapters.length) {
-    list.innerHTML = `<div class="empty chapter-empty">还没有章节。点击上方「续写${escapeHtml(info.next_title)}」让写作智能体开始写第一章，或在对话里让主智能体安排分章节写作。</div>`;
+    list.innerHTML = `<div class="empty chapter-empty">还没有章节。点击右上角「续写${escapeHtml(info.next_title)}」让写作智能体开始写第一章，或在对话里让主智能体安排分章节写作。</div>`;
   } else {
     info.chapters.forEach((chapter) => {
       const btn = document.createElement("button");
@@ -1147,7 +1264,7 @@ async function renderChapters(main) {
       setError(err.message);
     }
   });
-  const continueBtn = body.querySelector("#continue-next");
+  const continueBtn = actions.querySelector("#continue-next");
   continueBtn.addEventListener("click", async () => {
     continueBtn.disabled = true;
     try {
@@ -1183,12 +1300,14 @@ async function renderChapters(main) {
 async function renderChapterReader(body, info, path) {
   const chapter = (info.chapters || []).find((item) => item.path === path);
   body.innerHTML = `
-    <div class="panel-page chapters-page">
+    <div class="panel-page chapters-page reader-page">
       <div class="chapter-reader-head row">
         <button class="btn secondary" id="back-chapters" type="button">← 返回章节列表</button>
-        <button class="btn ghost" id="download-chapter" type="button">下载本章</button>
-        <button class="btn ghost" id="history-chapter" type="button" disabled>历史</button>
-        <button class="btn" id="edit-chapter" type="button" disabled>编辑</button>
+        <div class="tool-right">
+          <button class="btn ghost" id="download-chapter" type="button">下载本章</button>
+          <button class="btn ghost" id="history-chapter" type="button" disabled>历史</button>
+          <button class="btn" id="edit-chapter" type="button" disabled>编辑</button>
+        </div>
       </div>
       <article class="file-article md-body" id="chapter-reader">正在读取…</article>
     </div>
@@ -1278,7 +1397,7 @@ async function renderChapterHistory(body, info, path) {
   const chapter = (info.chapters || []).find((item) => item.path === path);
   if (!chapter) {
     body.innerHTML = `
-      <div class="panel-page chapters-page">
+      <div class="panel-page chapters-page reader-page">
         <div class="chapter-reader-head row">
           <button class="btn secondary" id="back-reader" type="button">← 返回阅读</button>
         </div>
@@ -1301,14 +1420,22 @@ async function renderChapterHistory(body, info, path) {
     loadError = err.message || "读取历史版本失败";
   }
   body.innerHTML = `
-    <div class="panel-page chapters-page">
+    <div class="panel-page chapters-page history-page">
       <div class="chapter-reader-head row">
         <button class="btn secondary" id="back-reader" type="button">← 返回阅读</button>
         <span class="muted">每章保留最近 10 个历史版本</span>
       </div>
-      <div class="history-list" id="history-list"></div>
+      <div class="history-cols">
+        <div class="history-list" id="history-list"></div>
+        <div class="history-pane" id="history-pane">
+          <div class="hist-pane-head">
+            <div class="hist-pane-meta" id="history-meta"></div>
+            <button class="btn secondary" id="restore-version" type="button" disabled>恢复此版本</button>
+          </div>
+          <article class="file-article md-body history-preview" id="history-preview"><p class="muted">从左侧选择一个历史版本查看内容。</p></article>
+        </div>
+      </div>
       <div class="error" data-error>${escapeHtml(loadError)}</div>
-      <article class="file-article md-body history-preview" id="history-preview" hidden></article>
     </div>
   `;
   body.querySelector("#back-reader").addEventListener("click", async () => {
@@ -1317,30 +1444,43 @@ async function renderChapterHistory(body, info, path) {
     await renderShell();
   });
   const list = body.querySelector("#history-list");
+  const pane = body.querySelector("#history-pane");
   const preview = body.querySelector("#history-preview");
+  const meta = body.querySelector("#history-meta");
+  const restoreBtn = body.querySelector("#restore-version");
   const errorNode = body.querySelector("[data-error]");
   if (!versions.length) {
     list.innerHTML = `<div class="empty chapter-empty">${loadError ? "历史版本读取失败。" : "这一章还没有历史版本。每次手动编辑、智能体写入或恢复前，旧内容都会自动保存在这里。"}</div>`;
+    pane.hidden = true;
     return;
   }
-  const previewVersion = async (version, button) => {
-    button.disabled = true;
+  let selected = null;
+  const selectVersion = async (version, item) => {
+    selected = version;
+    list.querySelectorAll(".history-item").forEach((node) => node.classList.toggle("selected", node === item));
+    restoreBtn.disabled = true;
     errorNode.textContent = "";
+    meta.textContent = "正在读取…";
+    preview.innerHTML = '<p class="muted">正在读取…</p>';
     try {
       const detail = await api(
         `/api/novels/${state.novel.id}/chapters/history/${encodeURIComponent(version.id)}?path=${encodeURIComponent(path)}`,
         { headers: authHeaders() }
       );
-      preview.hidden = false;
+      if (selected !== version) return;
+      meta.textContent = `${version.created_at} · ${version.source_label} · ${formatNumber(version.words)} 字`;
       fillMarkdown(preview, detail.content || "");
-      if (preview.scrollIntoView) preview.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      restoreBtn.disabled = false;
     } catch (err) {
+      if (selected !== version) return;
+      meta.textContent = "";
+      preview.innerHTML = '<p class="muted">读取历史版本失败。</p>';
       errorNode.textContent = err.message || "读取历史版本失败";
-    } finally {
-      button.disabled = false;
     }
   };
-  const restoreVersion = async (version, button) => {
+  const restoreVersion = async () => {
+    const version = selected;
+    if (!version) return;
     const first = await confirmDialog({
       title: "恢复历史版本",
       message: `确定把这一章恢复到 ${version.created_at}（${version.source_label}，${formatNumber(version.words)} 字）的版本吗？当前内容会先保存到历史记录。`,
@@ -1356,7 +1496,7 @@ async function renderChapterHistory(body, info, path) {
       danger: true,
     });
     if (!second) return;
-    button.disabled = true;
+    restoreBtn.disabled = true;
     errorNode.textContent = "";
     try {
       const result = await api(
@@ -1371,31 +1511,30 @@ async function renderChapterHistory(body, info, path) {
       await renderShell();
       showToast(`已恢复到 ${version.created_at} 的版本，共 ${formatNumber(result.chapter.words)} 字`);
     } catch (err) {
-      button.disabled = false;
+      restoreBtn.disabled = false;
       errorNode.textContent = err.message || "恢复失败";
     }
   };
-  versions.forEach((version) => {
-    const item = document.createElement("div");
+  restoreBtn.addEventListener("click", restoreVersion);
+  versions.forEach((version, index) => {
+    const item = document.createElement("button");
+    item.type = "button";
     item.className = "history-item";
     item.innerHTML = `
-      <div class="history-item-main">
-        <div class="history-item-title">${escapeHtml(version.title || chapter.title)}</div>
-        <div class="history-item-meta">${escapeHtml(version.created_at)} · ${escapeHtml(version.source_label)} · ${formatNumber(version.words)} 字</div>
-      </div>
-      <div class="history-item-actions">
-        <button class="btn ghost history-preview-btn" type="button">预览</button>
-        <button class="btn secondary history-restore-btn" type="button">恢复此版本</button>
-      </div>
+      <span class="history-item-main">
+        <span class="history-item-title">${escapeHtml(version.title || chapter.title)}</span>
+        <span class="history-item-meta">
+          <span class="history-tag">${escapeHtml(version.source_label)}</span>
+          <span>${escapeHtml(version.created_at)}</span>
+          <span>${formatNumber(version.words)} 字</span>
+        </span>
+      </span>
     `;
-    const previewBtn = item.querySelector(".history-preview-btn");
-    const restoreBtn = item.querySelector(".history-restore-btn");
-    previewBtn.addEventListener("click", () => previewVersion(version, previewBtn));
-    restoreBtn.addEventListener("click", () => restoreVersion(version, restoreBtn));
+    item.addEventListener("click", () => selectVersion(version, item));
     list.appendChild(item);
+    if (index === 0) selectVersion(version, item);
   });
 }
-
 function renderChapterEditor(body, info, path) {
   const chapter = (info.chapters || []).find((item) => item.path === path);
   if (!chapter) {
@@ -1415,7 +1554,7 @@ function renderChapterEditor(body, info, path) {
     return;
   }
   body.innerHTML = `
-    <div class="panel-page chapters-page">
+    <div class="panel-page chapters-page reader-page">
       <div class="chapter-reader-head row">
         <button class="btn secondary" id="cancel-edit" type="button">取消</button>
         <button class="btn" id="save-chapter" type="button">保存修改</button>
@@ -1493,9 +1632,9 @@ async function renderFiles(main) {
   const body = main.querySelector("#chat-body");
   const actions = main.querySelector("#head-actions");
   actions.innerHTML = `
-    <button class="btn secondary" id="export-txt">导出 txt</button>
-    <button class="btn secondary" id="export-md">导出 md</button>
-    <button class="btn secondary" id="export-docx">导出 Word</button>
+    <button class="btn secondary small" id="export-txt" type="button">导出 txt</button>
+    <button class="btn secondary small" id="export-md" type="button">导出 md</button>
+    <button class="btn secondary small" id="export-docx" type="button">导出 Word</button>
   `;
   actions.querySelector("#export-txt").addEventListener("click", () => downloadExport("txt"));
   actions.querySelector("#export-md").addEventListener("click", () => downloadExport("md"));
@@ -1504,7 +1643,7 @@ async function renderFiles(main) {
   const rail = document.querySelector("#file-rail");
   if (rail) {
     rail.innerHTML = `
-      <div class="file-rail-head">共享资料</div>
+      <div class="file-rail-head"><span>共享资料</span><span class="muted">${files.length} 个文件</span></div>
       <div class="file-rail-list" id="file-rail-list"></div>
     `;
     const list = rail.querySelector("#file-rail-list");
@@ -1523,10 +1662,12 @@ async function renderFiles(main) {
   }
 
   body.innerHTML = `
-    <article class="file-article md-body" id="file-article"></article>
-    <div class="file-actions row">
-      <label class="btn secondary">上传导入<input id="import-file" type="file" accept=".txt,.md,.markdown,text/plain,text/markdown" hidden /></label>
-      <span class="muted">资料只读显示；支持上传 txt / md 文本文件，单个不超过 10MB。</span>
+    <div class="panel-page">
+      <article class="file-article md-body" id="file-article"></article>
+      <div class="file-actions row">
+        <label class="btn secondary">上传导入<input id="import-file" type="file" accept=".txt,.md,.markdown,text/plain,text/markdown" hidden /></label>
+        <span class="muted">资料只读显示；支持上传 txt / md 文本文件，单个不超过 10MB。</span>
+      </div>
     </div>
   `;
   fillMarkdown(body.querySelector("#file-article"), shared.files[state.filePath] || "");
@@ -1563,12 +1704,21 @@ async function renderFiles(main) {
 
 function renderCustom(body) {
   body.innerHTML = `
-    <div class="panel-page stack">
-      <label>名称<input id="custom-name" placeholder="例如：时间线" /></label>
-      <label>一句话职责<input id="custom-role" placeholder="例如：专门管理各章的时间线" /></label>
-      <button class="btn secondary" id="gen-prompt">AI 生成提示词</button>
-      <label>提示词<textarea id="custom-prompt" placeholder="可先生成再修改，也可以直接自己写"></textarea></label>
-      <button class="btn" id="save-agent">保存子智能体</button>
+    <div class="panel-page form-page stack">
+      <div class="form-two">
+        <label>名称<input id="custom-name" placeholder="例如：时间线" /></label>
+        <label>职能<input id="custom-role" placeholder="例如：专门管理各章的时间线" /></label>
+      </div>
+      <div class="prompt-block">
+        <div class="prompt-head">
+          <span class="field-label">提示词</span>
+          <button class="btn secondary small" id="gen-prompt" type="button">AI 生成提示词</button>
+        </div>
+        <textarea id="custom-prompt" placeholder="可先生成再修改，也可以直接自己写"></textarea>
+      </div>
+      <div class="btn-row">
+        <button class="btn" id="save-agent" type="button">保存子智能体</button>
+      </div>
     </div>
   `;
   body.querySelector("#gen-prompt").addEventListener("click", async () => {
@@ -1604,21 +1754,39 @@ function renderCustom(body) {
   });
 }
 
+
 async function renderSettings(body) {
   state.providers = await api("/api/llm/providers", { headers: authHeaders() });
   const current = state.settings || {};
+  const activeTheme = currentTheme();
   const options = state.providers.map((item) => `<option value="${item.id}" ${item.id === current.provider ? "selected" : ""}>${item.name}</option>`).join("");
+  const themeButtons = THEMES.map((item) => `<button type="button" class="tpick ${item.id === activeTheme ? "active" : ""}" data-theme-choice="${item.id}"><i style="background:${item.swatch}"></i>${escapeHtml(item.name)}</button>`).join("");
   body.innerHTML = `
-    <div class="panel-page stack">
-      <p class="muted">当前 Key：${current.api_key_masked || "尚未保存"}。获取可用模型时可使用已保存的 Key；保存设置时仍需填写 Key。</p>
+    <div class="panel-page form-page stack">
+      <div class="theme-block">
+        <div class="field-label">外观主题</div>
+        <div class="theme-pills" id="theme-pills">${themeButtons}</div>
+      </div>
+      <p class="set-note">当前 Key：${current.api_key_masked || "尚未保存"}。获取可用模型时可使用已保存的 Key；保存设置时仍需填写 Key。</p>
       <label>服务商<select id="provider">${options}</select></label>
       <label id="base-url-wrap">自定义地址<input id="base-url" placeholder="https://example.com/v1" value="${escapeHtml(current.base_url || "")}" /></label>
       <label>API Key<input id="api-key" type="password" placeholder="请填写 API Key" /></label>
-      <button class="btn secondary" id="load-models">获取可用模型</button>
+      <div class="input-row">
+        <button class="btn secondary" id="load-models" type="button">获取可用模型</button>
+        <span class="hint-text muted" id="models-source">模型列表来源：获取后显示</span>
+      </div>
       <label>模型<select id="model"></select></label>
-      <button class="btn" id="save-settings">测试并保存</button>
+      <div class="btn-row">
+        <button class="btn" id="save-settings" type="button">测试并保存</button>
+      </div>
     </div>
   `;
+  body.querySelectorAll("[data-theme-choice]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      applyTheme(btn.dataset.themeChoice);
+      body.querySelectorAll("[data-theme-choice]").forEach((item) => item.classList.toggle("active", item === btn));
+    });
+  });
   const providerSelect = body.querySelector("#provider");
   const fillModels = (models) => {
     const select = body.querySelector("#model");
@@ -1632,11 +1800,7 @@ async function renderSettings(body) {
   };
   providerSelect.addEventListener("change", syncCustom);
   syncCustom();
-  const sourceHint = document.createElement("p");
-  sourceHint.className = "muted";
-  sourceHint.id = "models-source";
-  sourceHint.textContent = "获取模型后会显示列表来源：服务商返回或预置名单。";
-  body.querySelector("#load-models").insertAdjacentElement("afterend", sourceHint);
+  const sourceHint = body.querySelector("#models-source");
   body.querySelector("#load-models").addEventListener("click", async () => {
     try {
       const result = await api("/api/llm/models", {
