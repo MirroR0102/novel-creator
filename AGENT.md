@@ -231,7 +231,7 @@
 
 ### 第九部分：桌面端布局调整 + 6 套主题 + 注册确认密码 — 已完成（本地，待提交部署）
 
-- 主题：`app.css` 将全部颜色与阴影收进 CSS 变量，新增 6 套主题：`clear` 清冷（默认）、`warm` 暖纸、`forest` 森绿、`dusk` 暮紫、`rose` 蔷薇、`night` 深夜（深色，`color-scheme: dark`，覆盖气泡 / 编辑区 / 弹窗 / toast 等全部颜色）。`app.js` 顶部定义 `THEMES`、`applyTheme`（写 `html[data-theme]` 与 `localStorage.theme`，并同步 `meta[name=theme-color]`），启动时先应用；设置页顶部新增「外观主题」6 个带色块按钮，点选立即生效并高亮当前项。
+- 主题：`app.css` 将全部颜色与阴影收进 CSS 变量，新增 6 套主题：`clear` 清冷（默认）、`warm` 暖纸、`forest` 森绿、`dusk` 暮紫、`rose` 蔷薇、`night` 深夜（深色，`color-scheme: dark`，覆盖气泡 / 编辑区 / 弹窗 / toast 等全部颜色）。`app.js` 顶部定义 `THEMES`、`applyTheme`（写 `html[data-theme]` 与 `localStorage.theme`，并同步 `meta[name=theme-color]`），启动时先应用；齿轮菜单新增「外观主题」入口（`#open-theme` → `openThemeDialog`），弹出居中弹窗列出 6 个带色块按钮，点选立即生效并高亮当前项，模型设置页不再包含主题块。
 - 登录页：去掉「登录后从左侧选择…」说明，改为短句「写下你的故事。」；登录 / 注册改为等宽分段切换（`.auth-switch` / `.auth-tab`）；注册模式新增「确认密码」，前端校验必填、至少 6 位、两次一致；卡片宽 380px、主按钮全宽、回车提交。
 - 侧栏：宽 300 → 264px；顶部只留品牌，「新建」改次按钮；子列表分「对话 / 页面」两组；删除按钮改为悬停（或键盘聚焦 / 触屏）才显示且隐藏时不可点；左下角改为用户名 + 齿轮按钮，点击弹出菜单：模型设置 / 修改密码 / 退出（`#gear-menu`、`closeGearMenu`，点击外部或 Esc 关闭）。
 - 顶栏：改为两行标题（`.head-crumb` 小说名在上、`h2` 当前智能体或页面在下）；章节列表的「续写第 N 章」移到顶栏右侧 `#head-actions`，滚动时仍可点。
