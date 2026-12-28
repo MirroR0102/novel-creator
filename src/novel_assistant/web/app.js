@@ -327,6 +327,7 @@ function renderSidebar(sidebar) {
     <div class="agent-tree" id="agent-tree"></div>
     <div class="sidebar-foot">
       <div class="gear-menu" id="gear-menu" hidden>
+        <button class="gear-item" id="open-theme" type="button">外观主题</button>
         <button class="gear-item" id="open-settings" type="button">模型设置</button>
         <button class="gear-item" id="open-password" type="button">修改密码</button>
         <div class="gear-sep"></div>
@@ -456,10 +457,50 @@ function renderSidebar(sidebar) {
     state.filesOpen = false;
     await renderShell();
   });
+  sidebar.querySelector("#open-theme").addEventListener("click", () => {
+    closeGearMenu();
+    openThemeDialog();
+  });
   sidebar.querySelector("#open-password").addEventListener("click", () => {
     closeGearMenu();
     openPasswordDialog();
   });
+}
+
+function openThemeDialog() {
+  document.querySelector("#theme-dialog")?.remove();
+  const activeTheme = currentTheme();
+  const themeButtons = THEMES.map((item) => `<button type="button" class="tpick ${item.id === activeTheme ? "active" : ""}" data-theme-choice="${item.id}"><i style="background:${item.swatch}"></i>${escapeHtml(item.name)}</button>`).join("");
+  const mask = $(
+    `<div class="modal-mask" id="theme-dialog" role="dialog" aria-modal="true" aria-label="外观主题">
+      <div class="modal-card stack">
+        <h3>外观主题</h3>
+        <div class="theme-pills" id="theme-pills">${themeButtons}</div>
+        <div class="row modal-actions">
+          <button class="btn secondary" id="theme-close" type="button">关闭</button>
+        </div>
+      </div>
+    </div>`
+  );
+  document.body.appendChild(mask);
+  const onKey = (event) => {
+    if (event.key === "Escape") close();
+  };
+  const close = () => {
+    document.removeEventListener("keydown", onKey);
+    mask.remove();
+  };
+  document.addEventListener("keydown", onKey);
+  mask.addEventListener("click", (event) => {
+    if (event.target === mask) close();
+  });
+  mask.querySelectorAll("[data-theme-choice]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      applyTheme(btn.dataset.themeChoice);
+      mask.querySelectorAll("[data-theme-choice]").forEach((item) => item.classList.toggle("active", item === btn));
+    });
+  });
+  mask.querySelector("#theme-close").addEventListener("click", close);
 }
 
 function openPasswordDialog() {
@@ -1758,15 +1799,9 @@ function renderCustom(body) {
 async function renderSettings(body) {
   state.providers = await api("/api/llm/providers", { headers: authHeaders() });
   const current = state.settings || {};
-  const activeTheme = currentTheme();
   const options = state.providers.map((item) => `<option value="${item.id}" ${item.id === current.provider ? "selected" : ""}>${item.name}</option>`).join("");
-  const themeButtons = THEMES.map((item) => `<button type="button" class="tpick ${item.id === activeTheme ? "active" : ""}" data-theme-choice="${item.id}"><i style="background:${item.swatch}"></i>${escapeHtml(item.name)}</button>`).join("");
   body.innerHTML = `
     <div class="panel-page form-page stack">
-      <div class="theme-block">
-        <div class="field-label">外观主题</div>
-        <div class="theme-pills" id="theme-pills">${themeButtons}</div>
-      </div>
       <p class="set-note">当前 Key：${current.api_key_masked || "尚未保存"}。获取可用模型时可使用已保存的 Key；保存设置时仍需填写 Key。</p>
       <label>服务商<select id="provider">${options}</select></label>
       <label id="base-url-wrap">自定义地址<input id="base-url" placeholder="https://example.com/v1" value="${escapeHtml(current.base_url || "")}" /></label>
@@ -1781,12 +1816,6 @@ async function renderSettings(body) {
       </div>
     </div>
   `;
-  body.querySelectorAll("[data-theme-choice]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      applyTheme(btn.dataset.themeChoice);
-      body.querySelectorAll("[data-theme-choice]").forEach((item) => item.classList.toggle("active", item === btn));
-    });
-  });
   const providerSelect = body.querySelector("#provider");
   const fillModels = (models) => {
     const select = body.querySelector("#model");

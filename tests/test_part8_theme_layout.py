@@ -43,9 +43,22 @@ def test_gear_menu_replaces_sidebar_links():
     assert "GEAR_ICON" in script
     assert "closeGearMenu" in script
     assert "sidebar-foot" in script
-    # 菜单里仍然保留三个入口
-    for item in ["open-settings", "open-password", "logout"]:
+    # 菜单里保留四个入口
+    for item in ["open-theme", "open-settings", "open-password", "logout"]:
         assert f'id="{item}"' in script
+
+
+def test_theme_switcher_moved_out_of_model_settings():
+    script = (WEB / "app.js").read_text(encoding="utf-8")
+    # 主题由齿轮菜单单独弹窗选择
+    assert "function openThemeDialog" in script
+    assert 'id="theme-dialog"' in script
+    start = script.index("async function renderSettings")
+    end = script.index("function settingsPayload")
+    settings_body = script[start:end]
+    assert "data-theme-choice" not in settings_body
+    assert "theme-pills" not in settings_body
+    assert "THEMES" not in settings_body
 
 
 def test_custom_agent_uses_duty_wording():
