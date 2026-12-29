@@ -6,6 +6,15 @@ import pytest
 from fastapi.testclient import TestClient
 
 
+@pytest.fixture(autouse=True)
+def allow_loopback_llm_hosts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """测试里的大模型服务都是本机假服务器，默认把回环地址放进白名单。
+
+    校验内网/回环地址被拒的用例，自己在用例里 monkeypatch.delenv 覆盖。
+    """
+    monkeypatch.setenv("LLM_ALLOWED_HOSTS", "127.0.0.1,::1")
+
+
 @pytest.fixture()
 def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     target = tmp_path / "data"

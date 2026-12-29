@@ -12,7 +12,6 @@ from novel_assistant.chapter_history import (
     count_words,
     get_history_version,
     list_history,
-    snapshot_version,
 )
 from novel_assistant.conversations import load_status
 from novel_assistant.workspace import (
@@ -22,6 +21,7 @@ from novel_assistant.workspace import (
     append_changelog,
     ensure_novel_alive,
     file_lock,
+    snapshot_before_overwrite,
 )
 
 SETTINGS_FILE = "写作设置.json"
@@ -197,9 +197,9 @@ def save_chapter_content(folder: Path, relative: str, content: str, base_mtime: 
         _ensure_base_mtime(path, base_mtime, "编辑")
         existing = path.read_text(encoding="utf-8", errors="replace")
         if existing != content:
-            snapshot_version(folder, safe.as_posix(), "manual")
+            note = snapshot_before_overwrite(folder, safe, existing, "manual")
             atomic_write_text(path, content)
-            append_changelog(folder, "用户", f"手动编辑了 {safe.as_posix()}")
+            append_changelog(folder, "用户", f"手动编辑了 {safe.as_posix()}" + note)
     info = list_chapters(folder)
     item = next((chapter for chapter in info["chapters"] if chapter["path"] == safe.as_posix()), None)
     if item is None:
@@ -262,12 +262,12 @@ def restore_chapter_history(
             raise WorkspaceError(exc.message) from None
         existing = path.read_text(encoding="utf-8", errors="replace")
         if existing != version["content"]:
-            snapshot_version(folder, safe.as_posix(), "restore")
+            note = snapshot_before_overwrite(folder, safe, existing, "restore")
             atomic_write_text(path, version["content"])
             append_changelog(
                 folder,
                 "用户",
-                f"把 {safe.as_posix()} 恢复到 {version['created_at']} 的版本",
+                f"把 {safe.as_posix()} 恢复到 {version['created_at']} 的版本" + note,
             )
     info = list_chapters(folder)
     item = next((chapter for chapter in info["chapters"] if chapter["path"] == safe.as_posix()), None)

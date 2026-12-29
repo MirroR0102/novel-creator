@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Callable
 
 from novel_assistant.chapter_history import (
+    MAX_HISTORY_BYTES,
     SHARED_VERSION_FILES,
     ChapterHistoryError,
     atomic_write_text,
@@ -240,6 +241,22 @@ def append_changelog(folder: Path, actor: str, summary: str) -> None:
         atomic_write_text(path, existing + f"- {_now()} | {actor} | {summary}\n")
 
 
+def snapshot_before_overwrite(folder: Path, relative: Path, previous: str, source: str) -> str:
+    """覆盖前把旧内容存成历史版本，返回要追加到改动记录里的说明（正常为空字符串）。
+
+    旧内容超过 2MB 时历史版本会被跳过；这种情况必须写进改动记录，
+    否则用户以为存了历史，实际什么都没有。
+    """
+    if len(previous.encode("utf-8")) > MAX_HISTORY_BYTES:
+        return "（原内容超过 2MB，本次未保存历史版本）"
+    try:
+        snapshot_version(folder, relative.as_posix(), source)
+    except Exception:
+        logger.warning("保存历史版本失败：%s", relative.as_posix(), exc_info=True)
+        return "（本次未能保存历史版本）"
+    return ""
+
+
 def write_shared_file(
     folder: Path,
     relative: str,
@@ -264,18 +281,22 @@ def write_shared_file(
         if guard is not None:
             guard(path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        history_note = ""
         if path.is_file():
             try:
                 previous = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 previous = None
             if previous is not None and previous != content:
-                try:
-                    snapshot_version(folder, safe.as_posix(), source or source_for_actor(actor))
-                except Exception:
-                    logger.warning("保存章节历史版本失败：%s", safe.as_posix(), exc_info=True)
+                history_note = snapshot_before_overwrite(
+                    folder, safe, previous, source or source_for_actor(actor)
+                )
         atomic_write_text(path, content)
-        append_changelog(folder, actor.strip() or "未知", summary.strip() or f"更新了 {safe.as_posix()}")
+        append_changelog(
+            folder,
+            actor.strip() or "未知",
+            (summary.strip() or f"更新了 {safe.as_posix()}") + history_note,
+        )
         return path.read_text(encoding="utf-8")
 
 
@@ -320,13 +341,14 @@ def restore_file_history(folder: Path, relative: str, version_id: str) -> dict:
     with file_lock(folder, safe):
         current = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
         if current != version["content"]:
+            note = ""
             if path.is_file():
-                snapshot_version(folder, safe.as_posix(), "restore")
+                note = snapshot_before_overwrite(folder, safe, current, "restore")
             atomic_write_text(path, version["content"])
             append_changelog(
                 folder,
                 "用户",
-                f"把 {safe.as_posix()} 恢复到 {version['created_at']} 的版本",
+                f"把 {safe.as_posix()} 恢复到 {version['created_at']} 的版本" + note,
             )
         restored = {
             key: version[key]

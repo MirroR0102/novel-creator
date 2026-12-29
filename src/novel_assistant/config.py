@@ -21,6 +21,12 @@ class Settings(BaseSettings):
     port: int = 8000
     cert_check_host: str = "127.0.0.1"
     cert_check_port: int = 443
+    # 自定义接口地址的白名单：逗号分隔的主机名、IP 或网段（如 127.0.0.1,10.0.0.0/8）。
+    # 留空表示只允许公网地址，内网/回环/保留地址一律拒绝。
+    llm_allowed_hosts: str = ""
+
+    def allowed_llm_hosts(self) -> list[str]:
+        return [item.strip() for item in self.llm_allowed_hosts.replace(";", ",").split(",") if item.strip()]
 
     def is_production(self) -> bool:
         return self.app_env.strip().lower() == "production"

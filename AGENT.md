@@ -67,7 +67,7 @@
 - 阶段：T1–T5 已由测试智能体验收通过；T6 部署完成，线上地址 `https://39.105.54.92/`（阿里云轻量应用服务器，无域名，2026-12-28 启用 IP 地址 HTTPS 证书，certbot 定时续期）。四部分优化（① HTTPS、② 上传与账号安全、③ 流式输出、④ 章节管理）与共享资料历史版本、PDF 导出等都已提交推送并部署到线上。2026-12-29 完成一轮 10 项修复并部署：PDF 中文字体移出仓库（改用 `NOVEL_PDF_FONT` 指向服务器固定目录）、自建子智能体名称安全生成 graph 并在创建时 `compile()` 自检、`PUT /api/novels/{id}/files/{path}` 收紧（内容上限、来源由服务端决定、章节走冲突检查）、备份脚本改用一致性快照、单 worker 约束写进 systemd 与文档、共享资料与章节保存加 per-file 锁、对话摘要刷新移出锁、`.gitignore` 与 `.env.example` 修正。
 - 项目 Bot：项目-小说生成助手
 - 项目群：未建（用户说只建一个 Bot）
-- 下一步：没有待做的既定项；后续可按建议做界面样式改造（纸墨风格）或其它新功能。改动前后的线上验证：`https://39.105.54.92/health`、`https://39.105.54.92/sw.js`（CACHE=novel-assistant-v28）。Git 远程为 `https://github.com/MirroR0102/novel-creator.git`。
+- 下一步：没有待做的既定项；后续可按建议做界面样式改造（纸墨风格）或其它新功能。改动前后的线上验证：`https://39.105.54.92/health`、`https://39.105.54.92/sw.js`（CACHE=novel-assistant-v29）。Git 远程为 `https://github.com/MirroR0102/novel-creator.git`。
 
 ## 任务拆分
 
@@ -290,3 +290,13 @@
 - 配置与迁移：`LlmSettings` 新增 `context_tier` 列（默认 `auto`），`database.ensure_schema` 启动时为旧库 `ALTER TABLE` 补列；`LlmSettingsUpdate.context_tier` 可选，不传保留原值，非法值 422；设置页新增「上下文长度」下拉与说明，保存时随模型一起提交。
 - `orchestrator`：新增 `_context_plan` / `_history_budget_for`，`run_sub_agent`、`run_main_agent`、`_refresh_memory` 均按用户保存的模型窗口取预算；`sw.js` 缓存 v23 → v24，6 个测试文件同步。
 - 测试：新增 `tests/test_part13_budget.py` 9 项（模型窗口推断与档位、总预算边界、历史上限随共享资料变化、动态窗口大小、摘要边界一致、共享资料自定义上限、旧库补列、设置 API 校验、前端下拉与提交）。
+
+### 第十五部分：自定义地址内网限制 + 导入/章节上限统一 + 依赖锁定 — 已完成
+
+- 自定义接口地址（SSRF）：`providers.py` 新增 `ensure_outbound_url_allowed`，解析域名后按 IP 判断，`ip.is_global` 为假（内网、回环、链路本地、保留、组播、未指定，含 `169.254.169.254`）即拒绝；解析出多个 IP 时任一命中就拒绝；拒绝提示只说「指向内网、回环或保留地址，服务器不代为请求」+ 怎么放开白名单，不回显解析结果。`_validate_base_url` 额外拒绝带用户名/密码的地址。
+- 白名单：环境变量 `LLM_ALLOWED_HOSTS`（逗号分隔主机名、IP 或网段，`config.Settings.allowed_llm_hosts`），默认空＝只允许公网；本机/内网模型网关需显式写入，例如 `127.0.0.1,10.0.0.0/8,gateway.internal`。
+- 重定向：`llm_client` 改为 `follow_redirects=False`，`_send` 手动逐跳跟随（最多 3 跳），每跳用 `ensure_outbound_url_allowed` 重新校验，且只允许同一主机跳转（http→https 可以，跨站点直接拒绝），流式 `chat_complete_stream` 同样处理；发请求前也会对候选 URL 再校验一次（覆盖历史保存的旧配置）。
+- 导入上限统一：`/import` 按目标分档——章节文件用 `chapters.MAX_CHAPTER_BYTES`（2MB，413「该章节文件超过 2MB，请拆分后导入」），共享资料仍是 10MB；docx 解码后再按正文实际字节数复核一次；前端 `importSharedFile` 同步按目标选上限并提示，共享资料页说明改为「共享资料 10MB、章节 2MB」。
+- 历史版本不再静默跳过：新增 `workspace.snapshot_before_overwrite`，旧内容超过 2MB 时返回提示并写进改动记录「（原内容超过 2MB，本次未保存历史版本）」；`write_shared_file`、`save_chapter_content`、章节与设定文件恢复都走它，快照异常也会记「本次未能保存历史版本」。
+- 依赖锁定：`requirements.lock.txt` 按线上 venv `pip freeze --all` 生成（含传递依赖，精确 `==`，剔除 pip/setuptools/wheel 与 pytest 及其配套包），`requirements.txt` 只留直接依赖下限并移除 pytest，新增 `requirements-dev.txt`（`-r requirements.txt` + pytest）。部署说明第 2 节改为按锁文件安装并新增 2.1 节升级流程（改 `requirements.txt` → `.venv/bin/pip install --upgrade -r requirements.txt` → `pip freeze --all | grep -vE ...` 重新生成 → 提交 → 按第 7 节部署）；`deploy/env.production.example`、`.env.example` 增加 `LLM_ALLOWED_HOSTS`，部署说明新增 3.2 节说明内网限制与白名单。
+- 测试：新增 `tests/test_part17_ssrf_limits_deps.py` 16 项（私网/回环/元数据/域名解析到内网/多 IP 任一命中共拒绝、白名单按主机与网段放开、公网 IP 可用、同主机重定向可跟随、跳内网与跨站点重定向被拦（含流式）、`/api/llm/test` 返回可读错误、章节超限 413 且不落地、共享资料 3MB 仍可导入、docx 解码后复核、章节与设定文件历史超限提示、前端与锁文件断言）；`tests/conftest.py` 新增 autouse 白名单 `127.0.0.1,::1`（假模型服务器在本机）。`sw.js` 缓存 v28 → v29，7 个测试文件同步。

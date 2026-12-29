@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import json
 from typing import Any, Iterator
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from sqlalchemy.orm import Session
 
 from novel_assistant.crypto import decrypt_text
 from novel_assistant.models import LlmSettings
-from novel_assistant.providers import get_provider, resolve_base_url
+from novel_assistant.providers import ensure_outbound_url_allowed, get_provider, resolve_base_url
 
 TIMEOUT = 90.0
+MAX_REDIRECTS = 3
+_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 
 # 某些 HTTP 代理在无法解析上游域名时会返回 502/503/504，并带上连接失败的文字；
 # 这类响应说明是接口地址不可达，而不是服务商暂时故障。
@@ -80,14 +83,51 @@ def classify_http_error(status_code: int, payload: Any, *, context: str) -> LlmE
     return LlmError("provider_error", "连通测试失败，请检查地址、模型名和 API Key")
 
 
+def _allowed_url(url: str) -> str:
+    """发请求前校验目标地址；内网/回环/保留地址直接按地址问题报错。"""
+    try:
+        return ensure_outbound_url_allowed(url)
+    except ValueError as exc:
+        raise LlmError("invalid_base_url", str(exc)) from None
+
+
+def _redirect_target(current: str, location: str) -> str:
+    """校验重定向目标：只允许同主机跳转（如 http→https），每一跳都重新做地址校验。"""
+    target = urljoin(current, location)
+    current_host = (urlparse(current).hostname or "").lower()
+    target_host = (urlparse(target).hostname or "").lower()
+    if not target_host or target_host != current_host:
+        raise LlmError("invalid_base_url", "接口地址被重定向到其他站点，已拒绝代发请求")
+    return _allowed_url(target)
+
+
+def _send(
+    client: httpx.Client,
+    method: str,
+    url: str,
+    api_key: str,
+    json_body: dict[str, Any] | None,
+) -> httpx.Response:
+    """发一次请求，遇到重定向时手动逐跳跟随（httpx 的自动跟随会跳过地址校验）。"""
+    current = url
+    for _hop in range(MAX_REDIRECTS + 1):
+        response = client.request(method, current, headers=_headers(api_key), json=json_body)
+        location = response.headers.get("location")
+        if response.status_code not in _REDIRECT_STATUSES or not location:
+            return response
+        response.read()
+        current = _redirect_target(current, location)
+    raise LlmError("invalid_base_url", "接口地址跳转次数过多，请检查地址是否正确")
+
+
 def _request(method: str, urls: list[str], api_key: str, json_body: dict[str, Any] | None = None) -> tuple[int, Any, str]:
     last_connect_error: Exception | None = None
     last_response: tuple[int, Any, str] | None = None
     try:
-        with httpx.Client(timeout=TIMEOUT, follow_redirects=True) as client:
+        with httpx.Client(timeout=TIMEOUT, follow_redirects=False) as client:
             for url in urls:
                 try:
-                    response = client.request(method, url, headers=_headers(api_key), json=json_body)
+                    response = _send(client, method, _allowed_url(url), api_key, json_body)
                 except (httpx.ConnectError, httpx.ConnectTimeout, httpx.UnsupportedProtocol, httpx.InvalidURL) as exc:
                     last_connect_error = exc
                     continue
@@ -195,55 +235,64 @@ def chat_complete_stream(
     urls = _candidate_urls(base_url, "chat/completions")
     last_connect_error: Exception | None = None
     try:
-        with httpx.Client(timeout=TIMEOUT, follow_redirects=True) as client:
+        with httpx.Client(timeout=TIMEOUT, follow_redirects=False) as client:
             for url in urls:
+                current = _allowed_url(url)
                 try:
-                    with client.stream("POST", url, headers=_headers(api_key), json=body) as response:
-                        if response.status_code == 404 and url != urls[-1]:
-                            response.read()
-                            continue
-                        if response.status_code >= 400:
-                            raw = response.read().decode("utf-8", errors="replace")
-                            error = _decode_stream_error(response.status_code, raw)
-                            if response.status_code == 400 and "stream" in raw.lower():
-                                yield chat_complete(base_url, api_key, model, messages, **kwargs)
+                    for _hop in range(MAX_REDIRECTS + 1):
+                        with client.stream("POST", current, headers=_headers(api_key), json=body) as response:
+                            location = response.headers.get("location")
+                            if response.status_code in _REDIRECT_STATUSES and location:
+                                response.read()
+                                current = _redirect_target(current, location)
+                                continue
+                            if response.status_code == 404 and url != urls[-1]:
+                                response.read()
+                                break
+                            if response.status_code >= 400:
+                                raw = response.read().decode("utf-8", errors="replace")
+                                error = _decode_stream_error(response.status_code, raw)
+                                if response.status_code == 400 and "stream" in raw.lower():
+                                    yield chat_complete(base_url, api_key, model, messages, **kwargs)
+                                    return
+                                raise error
+                            content_type = (response.headers.get("content-type") or "").lower()
+                            if "text/event-stream" not in content_type:
+                                # 服务商忽略了 stream，按普通 JSON 响应解析整段内容。
+                                raw = response.read().decode("utf-8", errors="replace")
+                                try:
+                                    payload: Any = json.loads(raw)
+                                except ValueError as exc:
+                                    raise LlmError("provider_error", "服务商返回了无法识别的回复") from exc
+                                if isinstance(payload, dict) and payload.get("error") and not payload.get("choices"):
+                                    raise classify_http_error(400, payload, context="chat")
+                                try:
+                                    content = str(payload["choices"][0]["message"]["content"])
+                                except (KeyError, IndexError, TypeError) as exc:
+                                    raise LlmError("provider_error", "服务商返回了无法识别的回复") from exc
+                                yield content
                                 return
-                            raise error
-                        content_type = (response.headers.get("content-type") or "").lower()
-                        if "text/event-stream" not in content_type:
-                            # 服务商忽略了 stream，按普通 JSON 响应解析整段内容。
-                            raw = response.read().decode("utf-8", errors="replace")
-                            try:
-                                payload: Any = json.loads(raw)
-                            except ValueError as exc:
-                                raise LlmError("provider_error", "服务商返回了无法识别的回复") from exc
-                            if isinstance(payload, dict) and payload.get("error") and not payload.get("choices"):
-                                raise classify_http_error(400, payload, context="chat")
-                            try:
-                                content = str(payload["choices"][0]["message"]["content"])
-                            except (KeyError, IndexError, TypeError) as exc:
-                                raise LlmError("provider_error", "服务商返回了无法识别的回复") from exc
-                            yield content
+                            for line in response.iter_lines():
+                                line = line.strip()
+                                if not line.startswith("data:"):
+                                    continue
+                                data = line[5:].strip()
+                                if not data or data == "[DONE]":
+                                    if data == "[DONE]":
+                                        break
+                                    continue
+                                try:
+                                    payload = json.loads(data)
+                                except ValueError:
+                                    continue
+                                if isinstance(payload, dict) and payload.get("error") and not payload.get("choices"):
+                                    raise classify_http_error(500, payload, context="chat")
+                                piece = _stream_delta(payload)
+                                if piece:
+                                    yield piece
                             return
-                        for line in response.iter_lines():
-                            line = line.strip()
-                            if not line.startswith("data:"):
-                                continue
-                            data = line[5:].strip()
-                            if not data or data == "[DONE]":
-                                if data == "[DONE]":
-                                    break
-                                continue
-                            try:
-                                payload = json.loads(data)
-                            except ValueError:
-                                continue
-                            if isinstance(payload, dict) and payload.get("error") and not payload.get("choices"):
-                                raise classify_http_error(500, payload, context="chat")
-                            piece = _stream_delta(payload)
-                            if piece:
-                                yield piece
-                        return
+                    else:
+                        raise LlmError("invalid_base_url", "接口地址跳转次数过多，请检查地址是否正确")
                 except (httpx.ConnectError, httpx.ConnectTimeout, httpx.UnsupportedProtocol, httpx.InvalidURL) as exc:
                     last_connect_error = exc
                     continue

@@ -109,6 +109,8 @@ function confirmDialog({ title = "请确认", message = "", confirmText = "确�
 }
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+// 章节正文的保存上限也是 2MB（后端 MAX_CHAPTER_BYTES）；超了就再也存不回去，导入时先拦住。
+const MAX_CHAPTER_BYTES = 2 * 1024 * 1024;
 const ALLOWED_IMPORT_SUFFIXES = [".txt", ".md", ".markdown", ".docx"];
 const IMPORT_ACCEPT = ".txt,.md,.markdown,.docx,text/plain,text/markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 // 导出格式清单：以后加 epub 等格式，只要在这里追加一项，导出面板会自动多一个选项。
@@ -2008,7 +2010,7 @@ async function renderFiles(main) {
       <div class="error" data-error></div>
       <article class="file-article md-body" id="file-article"></article>
       <div class="file-actions row">
-        <span class="muted">共享资料只读展示；上传支持 txt / md / docx，单个不超过 10MB。</span>
+        <span class="muted">共享资料只读展示；上传支持 txt / md / docx，共享资料单个不超过 10MB，章节文件不超过 2MB。</span>
       </div>
     </div>
   `;
@@ -2042,11 +2044,18 @@ async function importSharedFile(event) {
     fail("文件是空的，没有可导入的内容");
     return;
   }
-  if (file.size > MAX_UPLOAD_BYTES) {
-    fail(`文件 ${formatUploadSize(file.size)}，超过 10MB 上限，请拆分后再上传`);
+  const target = state.filePath === "改动记录.md" ? "大纲.md" : state.filePath;
+  // 章节文件的上限是 2MB（超过就再也保存不了，也不能记历史），共享资料仍是 10MB。
+  const isChapter = target.startsWith("章节/");
+  const limit = isChapter ? MAX_CHAPTER_BYTES : MAX_UPLOAD_BYTES;
+  if (file.size > limit) {
+    fail(
+      isChapter
+        ? `该章节文件超过 ${formatUploadSize(limit)}，请拆分后导入`
+        : `文件 ${formatUploadSize(file.size)}，超过 10MB 上限，请拆分后再上传`
+    );
     return;
   }
-  const target = state.filePath === "改动记录.md" ? "大纲.md" : state.filePath;
   const ok = await confirmDialog({
     title: "覆盖导入",
     message: `上传的文件会替换「${target}」当前的全部内容，原内容会先保存为该文件的历史版本。确定继续吗？`,

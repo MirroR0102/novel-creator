@@ -11,6 +11,7 @@ from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from novel_assistant import chapters as chapters_module
 from novel_assistant.chapters import (
     ChapterConflictError,
     chapter_write_guard,
@@ -94,7 +95,7 @@ def _upload_limit_label(limit: int) -> str:
     return f"{limit} 字节"
 
 
-async def _read_upload_limited(file: UploadFile, limit: int) -> bytes:
+async def _read_upload_limited(file: UploadFile, limit: int, *, too_large: str | None = None) -> bytes:
     """分块读取上传内容，超过上限立即拒绝，避免把超大文件整个读进内存。"""
     chunks: list[bytes] = []
     total = 0
@@ -106,10 +107,26 @@ async def _read_upload_limited(file: UploadFile, limit: int) -> bytes:
         if total > limit:
             raise HTTPException(
                 status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                detail=f"文件不能超过 {_upload_limit_label(limit)}",
+                detail=too_large or f"文件不能超过 {_upload_limit_label(limit)}",
             )
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+def _import_limits(target: str) -> tuple[int, str | None]:
+    """按导入目标分档：章节文件用章节的 2MB 上限，共享资料仍用 10MB。
+
+    章节正文超过 2MB 就永远保存不了，也不能再记历史版本；必须在导入前拦住，
+    不能先写进文件再让用户发现不可编辑。
+    """
+    try:
+        is_chapter = chapter_relative(target) is not None
+    except WorkspaceError:
+        is_chapter = False
+    if not is_chapter:
+        return MAX_UPLOAD_BYTES, None
+    label = _upload_limit_label(chapters_module.MAX_CHAPTER_BYTES)
+    return chapters_module.MAX_CHAPTER_BYTES, f"该章节文件超过 {label}，请拆分后导入"
 
 
 def _owned_novel(novel_id: str, current_user: User, db: Session) -> Novel:
@@ -690,7 +707,8 @@ async def import_file(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="只支持上传 txt、md、docx 文件",
         )
-    raw = await _read_upload_limited(file, MAX_UPLOAD_BYTES)
+    limit, too_large = _import_limits(target)
+    raw = await _read_upload_limited(file, limit, too_large=too_large)
     if not raw:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="文件是空的，没有可导入的内容")
     if suffix == ".docx":
@@ -702,6 +720,9 @@ async def import_file(
         content = decode_upload(raw)
         if not content.strip():
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="文件里没有可导入的正文")
+    # docx 压缩后可能远小于正文，按解码后的实际字节数再核一次章节上限。
+    if too_large and len(content.encode("utf-8")) > limit:
+        raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=too_large)
     try:
         saved = write_shared_file(
             _folder(request, current_user, novel),
