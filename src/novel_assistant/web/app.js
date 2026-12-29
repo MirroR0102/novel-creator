@@ -116,6 +116,7 @@ const EXPORT_FORMATS = [
   { id: "txt", label: "TXT（.txt）", ext: "txt" },
   { id: "md", label: "Markdown（.md）", ext: "md" },
   { id: "docx", label: "Word（.docx）", ext: "docx" },
+  { id: "pdf", label: "PDF（.pdf）", ext: "pdf" },
 ];
 // 这三份核心设定会被智能体整篇覆盖，后端为它们保留最近 10 个历史版本。
 const SNAPSHOT_FILES = ["大纲.md", "世界观.md", "人物设定.md"];
@@ -127,7 +128,7 @@ function authHeaders(extra = {}) {
 }
 
 function looksLikeHtml(value) {
-  return typeof value === "string" && /<html[\s>]/i.test(value);
+  return typeof value === "string" && /<(?:!doctype|html|head|body)[\s>]/i.test(value);
 }
 
 function isGatewayStatus(status) {
@@ -135,9 +136,10 @@ function isGatewayStatus(status) {
 }
 
 function friendlyHttpMessage(status, data) {
-  if (isGatewayStatus(status) || looksLikeHtml(data)) {
-    return "服务暂时没有响应，请稍后刷新查看。";
-  }
+  // 请求被 Nginx 拦下时返回的是 HTML 错误页（尤其 413），必须按状态码给出具体原因。
+  if (status === 413) return "文件太大，被服务器拒绝（上限约 10MB）";
+  if (isGatewayStatus(status)) return `服务暂时没有响应（HTTP ${status}），请稍后刷新查看。`;
+  if (looksLikeHtml(data)) return `服务器返回了异常页面（HTTP ${status}），请稍后重试或联系管理员。`;
   const detail = data && data.detail ? data.detail : data;
   if (Array.isArray(detail)) {
     const first = detail[0] || {};
@@ -145,7 +147,7 @@ function friendlyHttpMessage(status, data) {
     return message ? message.replace(/^Value error,\s*/, "") : "请求失败";
   }
   const message = typeof detail === "string" ? detail : (detail && detail.message) || "";
-  if (looksLikeHtml(message)) return "服务暂时没有响应，请稍后刷新查看。";
+  if (looksLikeHtml(message)) return `服务器返回了异常页面（HTTP ${status}），请稍后重试或联系管理员。`;
   return message || "请求失败";
 }
 
@@ -174,6 +176,9 @@ async function api(path, options = {}) {
       resetAppState();
       renderAuth();
       setError("登录已过期，请重新登录。");
+      // 调用方 catch 里通常直接用 err.message 展示，这里统一成同一句，避免被后端文案覆盖。
+      error.message = "登录已过期，请重新登录。";
+      error.authExpired = true;
     }
     throw error;
   }
@@ -2000,6 +2005,7 @@ async function renderFiles(main) {
 
   body.innerHTML = `
     <div class="panel-page">
+      <div class="error" data-error></div>
       <article class="file-article md-body" id="file-article"></article>
       <div class="file-actions row">
         <span class="muted">共享资料只读展示；上传支持 txt / md / docx，单个不超过 10MB。</span>
@@ -2009,19 +2015,35 @@ async function renderFiles(main) {
   fillMarkdown(body.querySelector("#file-article"), shared.files[state.filePath] || "");
 }
 
+function formatUploadSize(bytes) {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)}KB`;
+  return `${bytes} 字节`;
+}
+
 async function importSharedFile(event) {
   const input = event.target;
   const file = input.files[0];
   if (!file) return;
   input.value = "";
+  // 导入失败必须当场说清是哪个文件、什么原因，同时写进页面错误行和 toast，避免静默失败。
+  const fail = (reason) => {
+    const message = `导入「${file.name}」失败：${reason}`;
+    setError(message);
+    showToast(message);
+  };
   const match = file.name.match(/\.[^.]+$/);
   const suffix = match ? match[0].toLowerCase() : "";
   if (!ALLOWED_IMPORT_SUFFIXES.includes(suffix)) {
-    setError("只支持上传 txt、md、docx 文件");
+    fail(`不支持${suffix ? `「${suffix}」后缀` : "没有后缀的文件"}，只能导入 txt、md、docx`);
+    return;
+  }
+  if (file.size === 0) {
+    fail("文件是空的，没有可导入的内容");
     return;
   }
   if (file.size > MAX_UPLOAD_BYTES) {
-    setError("文件不能超过 10MB");
+    fail(`文件 ${formatUploadSize(file.size)}，超过 10MB 上限，请拆分后再上传`);
     return;
   }
   const target = state.filePath === "改动记录.md" ? "大纲.md" : state.filePath;
@@ -2043,8 +2065,14 @@ async function importSharedFile(event) {
       body: form,
     });
     await renderShell();
+    setError("");
+    showToast(`已把「${file.name}」导入到「${target}」`);
   } catch (err) {
-    setError(err.message);
+    if (err.authExpired) {
+      fail("登录已过期，请重新登录后再上传一次");
+      return;
+    }
+    fail(err.message || "未知原因");
   }
 }
 
@@ -2063,17 +2091,18 @@ async function openExportDialog() {
       <div class="modal-card stack">
         <h3>导出小说</h3>
         <div class="stack">
-          <span class="field-label">格式</span>
-          <div class="row" id="export-formats">
-            ${EXPORT_FORMATS.map((item) => `<button class="btn secondary small" type="button" data-format="${item.id}">${escapeHtml(item.label)}</button>`).join("")}
-          </div>
+          <label>格式
+            <select id="export-format">
+              ${EXPORT_FORMATS.map((item) => `<option value="${item.id}">${escapeHtml(item.label)}</option>`).join("")}
+            </select>
+          </label>
+          <label>导出内容
+            <select id="export-scope">
+              <option value="">整本小说</option>
+              ${chapters.map((chapter) => `<option value="${escapeHtml(chapter.path)}" data-label="${escapeHtml(chapter.name)}">${escapeHtml(chapter.name)}</option>`).join("")}
+            </select>
+          </label>
         </div>
-        <label>导出内容
-          <select id="export-scope">
-            <option value="">整本小说</option>
-            ${chapters.map((chapter) => `<option value="${escapeHtml(chapter.path)}" data-label="${escapeHtml(chapter.name)}">${escapeHtml(chapter.name)}</option>`).join("")}
-          </select>
-        </label>
         <div class="error" data-error></div>
         <div class="row modal-actions">
           <button class="btn secondary" id="export-cancel" type="button">取消</button>
@@ -2083,15 +2112,10 @@ async function openExportDialog() {
     </div>`
   );
   document.body.appendChild(mask);
-  const chips = [...mask.querySelectorAll("#export-formats button")];
+  const formatSelect = mask.querySelector("#export-format");
   const startBtn = mask.querySelector("#export-start");
   const errorNode = mask.querySelector("[data-error]");
-  const selectFormat = (id) => {
-    format = id;
-    chips.forEach((chip) => chip.classList.toggle("secondary", chip.dataset.format !== id));
-  };
-  chips.forEach((chip) => chip.addEventListener("click", () => selectFormat(chip.dataset.format)));
-  selectFormat(format);
+  formatSelect.value = format;
   const onKey = (event) => {
     if (event.key === "Escape") close();
   };
@@ -2112,7 +2136,7 @@ async function openExportDialog() {
     startBtn.disabled = true;
     errorNode.textContent = "";
     try {
-      await runExport(format, part, label);
+      await runExport(formatSelect.value, part, label);
       close();
     } catch (err) {
       errorNode.textContent = err.message || "导出失败";

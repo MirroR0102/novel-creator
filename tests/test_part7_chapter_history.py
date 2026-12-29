@@ -277,4 +277,4 @@ def test_frontend_has_history_and_centered_confirm_dialogs():
     assert ".btn.danger" in styles
     assert ".modal-mask" in styles
     assert "place-items: center" in styles
-    assert "novel-assistant-v26" in worker
+    assert "novel-assistant-v27" in worker

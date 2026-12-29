@@ -1,5 +1,8 @@
 from io import BytesIO
+import json
 from pathlib import Path
+import shutil
+import subprocess
 from zipfile import ZipFile
 
 from tests.conftest import auth_header, login, register
@@ -271,3 +274,187 @@ def test_frontend_upload_accepts_docx_and_exports_from_menu():
     assert '"docx"' in script
     assert 'label class="btn secondary small">上传文件' in script
     assert "上传支持 txt / md / docx" in script
+    # 格式与导出内容都用同一种下拉，格式清单仍由数组驱动
+    assert 'id="export-format"' in script
+    assert 'id="export-scope"' in script
+    assert "EXPORT_FORMATS.map" in script
+    assert '{ id: "pdf", label: "PDF（.pdf）", ext: "pdf" }' in script
+
+
+def _long_outline() -> str:
+    paragraph = "林夏推开门，风雪扑面而来，" + "灯火在长街上摇晃。" * 40
+    return "\n\n".join(f"第{index}段：{paragraph}" for index in range(30))
+
+
+def test_export_pdf_embeds_chinese_font_and_paginates(client):
+    token = _login(client, "pdfuser")
+    novel = _create_novel(client, token, "PDF之书")
+    client.put(
+        f"/api/novels/{novel['id']}/files/大纲.md",
+        headers=auth_header(token),
+        json={"content": "# 第一章 雪夜\n\n" + _long_outline(), "actor": "大纲", "summary": "写入大纲"},
+    )
+    response = client.get(
+        f"/api/novels/{novel['id']}/export",
+        headers=auth_header(token),
+        params={"format": "pdf"},
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/pdf"
+    body = response.content
+    assert body.startswith(b"%PDF")
+    # 中文字体以 TrueType 子集嵌入，不依赖阅读器本机字体。
+    assert b"FontFile2" in body
+    assert b"NotoSansSC" in body
+    pages = body.count(b"/Type /Page") - body.count(b"/Type /Pages")
+    assert pages > 1, "整本导出应该自动分页，而不是挤在一页"
+
+
+def test_export_pdf_supports_single_chapter(client):
+    token = _login(client, "pdfchapter")
+    novel = _create_novel(client, token, "PDF单章")
+    client.put(
+        f"/api/novels/{novel['id']}/files/章节/第一章.md",
+        headers=auth_header(token),
+        json={"content": "# 第一章 启程\n\n林夏出发了。", "actor": "分章节写作", "summary": "写入第一章"},
+    )
+    response = client.get(
+        f"/api/novels/{novel['id']}/export",
+        headers=auth_header(token),
+        params={"format": "pdf", "part": "章节/第一章.md"},
+    )
+    assert response.status_code == 200
+    assert response.content.startswith(b"%PDF")
+
+
+def test_pdf_font_subset_covers_common_chinese():
+    from fontTools.ttLib import TTFont
+
+    font_path = ROOT / "src" / "novel_assistant" / "assets" / "NotoSansSC-Regular.ttf"
+    assert font_path.is_file()
+    assert (ROOT / "src" / "novel_assistant" / "assets" / "OFL-NotoSansSC.txt").is_file()
+    cmap = TTFont(font_path).getBestCmap()
+    for char in "小说生成助手雪夜林夏第一章大纲人物设定世界观，。！？“”":
+        assert ord(char) in cmap, f"字体子集缺少字形：{char}"
+
+
+def test_requirements_include_fpdf2():
+    text = (ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
+    assert "fpdf2" in text
+
+
+def _assert_rejected(client, token, novel, filename, payload, mime, expected):
+    response = client.post(
+        f"/api/novels/{novel['id']}/import",
+        headers=auth_header(token),
+        data={"target": "大纲.md"},
+        files={"file": (filename, payload, mime)},
+    )
+    assert response.status_code == 400
+    detail = response.json()["detail"]
+    assert expected in detail
+    return detail
+
+
+def test_import_rejects_empty_and_blank_files(client):
+    token = _login(client, "importempty")
+    novel = _create_novel(client, token, "空文件导入")
+    _assert_rejected(client, token, novel, "空.txt", b"", "text/plain", "文件是空的")
+    _assert_rejected(client, token, novel, "空白.md", "  \n\n".encode("utf-8"), "text/markdown", "没有可导入的正文")
+    content = client.get(
+        f"/api/novels/{novel['id']}/files/大纲.md",
+        headers=auth_header(token),
+    ).json()["content"]
+    assert content.strip(), "被拒绝的导入不能把原正文清空"
+
+
+def test_import_errors_are_readable(client):
+    token = _login(client, "importerror")
+    novel = _create_novel(client, token, "导入报错")
+    detail = _assert_rejected(client, token, novel, "旧稿.wps", b"whatever", "application/octet-stream", "只支持上传")
+    assert "txt" in detail and "docx" in detail
+    _assert_rejected(client, token, novel, "坏.zip.docx", b"not a zip at all", DOCX_MIME, "Word")
+    _assert_rejected(client, token, novel, "空正文.docx", _docx_bytes_without_text(), DOCX_MIME, "正文")
+
+
+def test_import_rejects_oversize_payload_with_413(client, monkeypatch):
+    token = _login(client, "importbig")
+    novel = _create_novel(client, token, "超限导入")
+    monkeypatch.setattr("novel_assistant.routers.novels.MAX_UPLOAD_BYTES", 2048)
+    response = client.post(
+        f"/api/novels/{novel['id']}/import",
+        headers=auth_header(token),
+        data={"target": "大纲.md"},
+        files={"file": ("大文件.txt", b"a" * 2049, "text/plain")},
+    )
+    assert response.status_code == 413
+    assert "2KB" in response.json()["detail"]
+
+
+def _docx_bytes_without_text() -> bytes:
+    from docx import Document
+
+    document = Document()
+    document.add_paragraph("   ")
+    buffer = BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+def test_frontend_import_errors_name_file_and_reason():
+    script = (ROOT / "src" / "novel_assistant" / "web" / "app.js").read_text(encoding="utf-8")
+    # 每条失败提示都带文件名与原因
+    assert "导入「${file.name}」失败：" in script
+    assert "文件是空的，没有可导入的内容" in script
+    assert "超过 10MB 上限" in script
+    assert "只能导入 txt、md、docx" in script
+    # 413（Nginx 返回 HTML）单独识别成「文件太大」，不再落到通用文案
+    assert 'if (status === 413) return "文件太大，被服务器拒绝（上限约 10MB）";' in script
+    assert "服务暂时没有响应（HTTP ${status}）" in script
+    # 401 的提示不被后端文案覆盖，并提示重新上传
+    assert "err.authExpired" in script
+    assert "登录已过期，请重新登录后再上传一次" in script
+    # 共享资料页要有可见的错误行，避免导入失败静默
+    assert '<div class="error" data-error></div>' in script
+    assert "已把「${file.name}」导入到「${target}」" in script
+
+
+def test_friendly_http_message_gives_reason_for_413_html(tmp_path):
+    """把前端错误映射函数抽出来跑一遍：413 的 HTML 页面要说「文件太大」，400 的 JSON 要原样透出。"""
+    if shutil.which("node") is None:
+        return
+    script = (ROOT / "src" / "novel_assistant" / "web" / "app.js").read_text(encoding="utf-8")
+    start = script.index("function looksLikeHtml")
+    end = script.index("async function api(")
+    engine = tmp_path / "http_message.js"
+    engine.write_text(
+        script[start:end]
+        + """
+const html413 = "<html><head><title>413 Request Entity Too Large</title></head><body>nginx</body></html>";
+const cases = [
+  friendlyHttpMessage(413, html413),
+  friendlyHttpMessage(413, "plain text too"),
+  friendlyHttpMessage(400, { detail: "文件是空的，没有可导入的内容" }),
+  friendlyHttpMessage(400, { detail: "只支持上传 txt、md、docx 文件" }),
+  friendlyHttpMessage(502, "<html><body>bad gateway</body></html>"),
+  friendlyHttpMessage(500, "<html><body>oops</body></html>"),
+];
+console.log(JSON.stringify(cases));
+""",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [shutil.which("node"), str(engine)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    messages = json.loads(result.stdout.strip())
+    assert messages[0] == "文件太大，被服务器拒绝（上限约 10MB）"
+    assert messages[1] == "文件太大，被服务器拒绝（上限约 10MB）"
+    assert messages[2] == "文件是空的，没有可导入的内容"
+    assert messages[3] == "只支持上传 txt、md、docx 文件"
+    assert "HTTP 502" in messages[4]
+    assert "HTTP 500" in messages[5]
+

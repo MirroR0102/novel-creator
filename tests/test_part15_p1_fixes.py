@@ -257,4 +257,4 @@ def test_web_exposes_shared_file_history_entry(client):
     script = client.get("/app.js").text
     assert "openFileHistoryDialog" in script
     assert 'id="file-history"' in script
-    assert "novel-assistant-v26" in client.get("/sw.js").text
+    assert "novel-assistant-v27" in client.get("/sw.js").text

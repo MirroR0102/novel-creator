@@ -23,7 +23,16 @@ from novel_assistant.chapters import (
 )
 from novel_assistant.conversations import load_history, load_status
 from novel_assistant.deps import get_current_user, get_db
-from novel_assistant.export_files import DocxParseError, build_docx, build_md, build_txt, decode_upload, parse_docx
+from novel_assistant.export_files import (
+    DocxParseError,
+    PdfFontMissingError,
+    build_docx,
+    build_md,
+    build_pdf,
+    build_txt,
+    decode_upload,
+    parse_docx,
+)
 from novel_assistant.llm_client import LlmError
 from novel_assistant.models import Novel, User
 from novel_assistant.orchestrator import ChatBusyError, generate_agent_prompt, prepare_chat_turn, start_chat_turn_in_background
@@ -669,6 +678,8 @@ async def import_file(
             detail="只支持上传 txt、md、docx 文件",
         )
     raw = await _read_upload_limited(file, MAX_UPLOAD_BYTES)
+    if not raw:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="文件是空的，没有可导入的内容")
     if suffix == ".docx":
         try:
             content = parse_docx(raw)
@@ -676,6 +687,8 @@ async def import_file(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=exc.message) from None
     else:
         content = decode_upload(raw)
+        if not content.strip():
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="文件里没有可导入的正文")
     try:
         saved = write_shared_file(
             _folder(request, current_user, novel),
@@ -714,9 +727,15 @@ def export_novel(
             payload = build_docx(folder, novel.title, chosen)
             media = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             filename = f"{novel.title}.docx"
+        elif format == "pdf":
+            payload = build_pdf(folder, novel.title, chosen)
+            media = "application/pdf"
+            filename = f"{novel.title}.pdf"
         else:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="只支持导出 txt、md 或 Word")
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="只支持导出 txt、md、Word 或 PDF")
     except FileNotFoundError:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="要导出的部分不存在") from None
+    except PdfFontMissingError as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=exc.message) from None
     headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"}
     return Response(content=payload, media_type=media, headers=headers)

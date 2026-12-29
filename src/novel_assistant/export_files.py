@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import zipfile
 from io import BytesIO
@@ -12,6 +13,11 @@ from docx.text.paragraph import Paragraph
 from novel_assistant.workspace import read_for_agent
 
 DOCX_SUFFIX = ".docx"
+# PDF 用 fpdf2 生成，中文字体随仓库提供（Noto Sans SC 子集，SIL OFL 1.1）。
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+PDF_FONT_FAMILY = "NotoSansSC"
+DEFAULT_PDF_FONT = ASSETS_DIR / "NotoSansSC-Regular.ttf"
+PDF_FONT_ENV = "NOVEL_PDF_FONT"
 # .docx 是压缩包，先限制条目数与解压体积，避免解析炸弹。
 MAX_DOCX_ENTRIES = 2000
 MAX_DOCX_ENTRY_BYTES = 20 * 1024 * 1024
@@ -70,6 +76,61 @@ def build_docx(folder: Path, title: str, part: str | None = None) -> bytes:
     buffer = BytesIO()
     document.save(buffer)
     return buffer.getvalue()
+
+
+class PdfFontMissingError(RuntimeError):
+    """PDF 中文字体缺失，message 直接展示给用户。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+def pdf_font_path() -> Path:
+    """返回 PDF 用的中文字体路径；可用 NOVEL_PDF_FONT 指向别的字体文件。"""
+    override = os.environ.get(PDF_FONT_ENV, "").strip()
+    path = Path(override).expanduser() if override else DEFAULT_PDF_FONT
+    if not path.is_file():
+        raise PdfFontMissingError(
+            "PDF 导出缺少中文字体文件，请联系管理员确认部署目录里 src/novel_assistant/assets/NotoSansSC-Regular.ttf 是否存在"
+        )
+    return path
+
+
+def build_pdf(folder: Path, title: str, part: str | None = None) -> bytes:
+    """导出为 PDF：标题用大字号，## 段落转小标题，正文按字符换行并自动分页。"""
+    from fpdf import FPDF  # 只有导出 PDF 时才需要 fpdf2
+
+    font_path = pdf_font_path()
+    text = collect_novel_text(folder, title, part)
+    pdf = FPDF(format="A4")
+    pdf.set_margins(18, 18, 18)
+    pdf.set_auto_page_break(auto=True, margin=18)
+    pdf.add_font(PDF_FONT_FAMILY, fname=str(font_path))
+    pdf.add_page()
+    single_part = bool(part and part != "all")
+    for index, line in enumerate(text.splitlines()):
+        stripped = line.rstrip()
+        if stripped == f"《{title}》":
+            pdf.set_font(PDF_FONT_FAMILY, size=20)
+            pdf.multi_cell(0, 12, title, align="C", wrapmode="CHAR")
+            pdf.ln(4)
+        elif single_part and index == 0:
+            pdf.set_font(PDF_FONT_FAMILY, size=18)
+            pdf.multi_cell(0, 11, Path(stripped).stem, wrapmode="CHAR")
+            pdf.ln(3)
+        elif stripped.startswith("## ") or stripped.startswith("# "):
+            hashes = 3 if stripped.startswith("## ") else 2
+            pdf.ln(3)
+            pdf.set_font(PDF_FONT_FAMILY, size=15)
+            pdf.multi_cell(0, 9, stripped[hashes:], wrapmode="CHAR")
+            pdf.ln(2)
+        elif stripped == "":
+            pdf.ln(3)
+        else:
+            pdf.set_font(PDF_FONT_FAMILY, size=11)
+            pdf.multi_cell(0, 7, stripped, wrapmode="CHAR")
+    return bytes(pdf.output())
 
 
 def decode_upload(raw: bytes) -> str:
