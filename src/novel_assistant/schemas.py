@@ -88,9 +88,18 @@ class NovelFilePublic(BaseModel):
 
 
 class NovelFileUpdate(BaseModel):
-    content: str
-    actor: str = Field(min_length=1, max_length=50)
+    # 章节正文的写入上限是 2MB，这里用同一上限，避免绕过章节接口写超长内容。
+    content: str = Field(max_length=2 * 1024 * 1024)
     summary: str = Field(min_length=1, max_length=500)
+    # 章节文件可选传当前版本 mtime；服务端据此做「文件已被更新」的冲突检查。
+    base_mtime: float | None = None
+
+    @field_validator("content")
+    @classmethod
+    def _validate_content(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 2 * 1024 * 1024:
+            raise ValueError("内容过大（最多 2MB）")
+        return value
 
 
 class LlmProviderPublic(BaseModel):

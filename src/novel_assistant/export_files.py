@@ -13,11 +13,13 @@ from docx.text.paragraph import Paragraph
 from novel_assistant.workspace import read_for_agent
 
 DOCX_SUFFIX = ".docx"
-# PDF 用 fpdf2 生成，中文字体随仓库提供（Noto Sans SC 子集，SIL OFL 1.1）。
+# PDF 用 fpdf2 生成，中文字体（Noto Sans SC 子集，SIL OFL 1.1）不再随仓库提供：
+# 部署时把字体放到服务器固定目录，再用 NOVEL_PDF_FONT 指过去。
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 PDF_FONT_FAMILY = "NotoSansSC"
 DEFAULT_PDF_FONT = ASSETS_DIR / "NotoSansSC-Regular.ttf"
 PDF_FONT_ENV = "NOVEL_PDF_FONT"
+PDF_FONT_SERVER_HINT = "/usr/local/share/fonts/novel-assistant/NotoSansSC-Regular.ttf"
 # .docx 是压缩包，先限制条目数与解压体积，避免解析炸弹。
 MAX_DOCX_ENTRIES = 2000
 MAX_DOCX_ENTRY_BYTES = 20 * 1024 * 1024
@@ -87,12 +89,21 @@ class PdfFontMissingError(RuntimeError):
 
 
 def pdf_font_path() -> Path:
-    """返回 PDF 用的中文字体路径；可用 NOVEL_PDF_FONT 指向别的字体文件。"""
+    """返回 PDF 用的中文字体路径；可用 NOVEL_PDF_FONT 指向别的字体文件。
+
+    字体不随仓库分发：没设 NOVEL_PDF_FONT 时只在本机开发目录里找，
+    找不到就抛可读错误，避免生成中文全是方块的 PDF。
+    """
     override = os.environ.get(PDF_FONT_ENV, "").strip()
     path = Path(override).expanduser() if override else DEFAULT_PDF_FONT
     if not path.is_file():
+        if override:
+            raise PdfFontMissingError(
+                f"PDF 导出缺少中文字体：环境变量 {PDF_FONT_ENV} 指向的 {path} 不存在，请联系管理员修正"
+            )
         raise PdfFontMissingError(
-            "PDF 导出缺少中文字体文件，请联系管理员确认部署目录里 src/novel_assistant/assets/NotoSansSC-Regular.ttf 是否存在"
+            "PDF 导出缺少中文字体：字体文件不随代码仓库分发，请联系管理员把 NotoSansSC-Regular.ttf 放到服务器固定目录"
+            f"（例如 {PDF_FONT_SERVER_HINT}），并用环境变量 {PDF_FONT_ENV} 指向它"
         )
     return path
 

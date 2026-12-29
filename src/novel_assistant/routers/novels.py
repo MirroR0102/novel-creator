@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from novel_assistant.chapters import (
     ChapterConflictError,
+    chapter_write_guard,
     list_chapter_history,
     list_chapters,
     next_chapter_prompt,
@@ -66,6 +67,7 @@ from novel_assistant.workspace import (
     WorkspaceError,
     add_custom_agent,
     bootstrap_novel,
+    chapter_relative,
     delete_novel_workspace,
     list_file_history,
     load_registry,
@@ -345,15 +347,26 @@ def update_file(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> NovelFilePublic:
+    """整篇覆盖共享资料或章节。
+
+    来源（改动记录的 actor / 历史版本标签）一律由服务端决定，不接受客户端传入；
+    章节文件走和章节编辑器一样的冲突检查（写作智能体生成中、base_mtime 已过期）。
+    """
     novel = _owned_novel(novel_id, current_user, db)
+    folder = _folder(request, current_user, novel)
     try:
+        guard = chapter_write_guard(folder, payload.base_mtime) if chapter_relative(file_path) else None
         content = write_shared_file(
-            _folder(request, current_user, novel),
+            folder,
             file_path,
             payload.content,
-            payload.actor,
+            current_user.username,
             payload.summary,
+            source="manual",
+            guard=guard,
         )
+    except ChapterConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message) from None
     except WorkspaceError as exc:
         _raise_workspace(exc)
     return NovelFilePublic(path=file_path, content=content)
@@ -736,6 +749,7 @@ def export_novel(
     except FileNotFoundError:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="要导出的部分不存在") from None
     except PdfFontMissingError as exc:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=exc.message) from None
+        # 字体是部署期依赖：缺字体属于服务端暂不可用，返回可读提示而不是 500。
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=exc.message) from None
     headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"}
     return Response(content=payload, media_type=media, headers=headers)

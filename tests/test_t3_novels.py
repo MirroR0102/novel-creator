@@ -89,6 +89,7 @@ def test_update_shared_file_writes_changelog_and_other_agent_can_read(client):
         headers=auth_header(token),
         json={
             "content": "主角：林夏，性格冷静。",
+            # 客户端传的 actor 不再生效：改动记录的来源由服务端按当前用户填写。
             "actor": "人物设定",
             "summary": "写入主角林夏的初步设定",
         },
@@ -101,7 +102,8 @@ def test_update_shared_file_writes_changelog_and_other_agent_can_read(client):
     )
     assert changelog.status_code == 200
     log_text = changelog.json()["content"]
-    assert "人物设定" in log_text
+    assert "| alice | 写入主角林夏的初步设定" in log_text
+    assert "| 人物设定 |" not in log_text
     assert "林夏" in log_text or "写入主角林夏" in log_text
 
     shared = client.get(
@@ -113,7 +115,7 @@ def test_update_shared_file_writes_changelog_and_other_agent_can_read(client):
     payload = shared.json()
     assert payload["reader"] == "审稿"
     assert "林夏" in payload["files"]["人物设定.md"]
-    assert "人物设定" in payload["changelog"]
+    assert "写入主角林夏的初步设定" in payload["changelog"]
 
 
 def test_second_novel_has_independent_folder(client, data_dir: Path):

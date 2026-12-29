@@ -13,7 +13,7 @@ from novel_assistant.workspace import ensure_novel_alive
 CHAT_DIR = "对话"
 STALE_RUNNING_SECONDS = 20 * 60
 
-_locks: dict[str, threading.Lock] = {}
+_locks: dict[str, threading.RLock] = {}
 _locks_guard = threading.Lock()
 
 
@@ -51,12 +51,13 @@ def _read_json_with_retry(path: Path):
     raise last_error  # type: ignore[misc]
 
 
-def _lock_for(folder: Path, agent_id: str) -> threading.Lock:
+def agent_lock(folder: Path, agent_id: str) -> threading.RLock:
+    """按对话路径缓存一把可重入锁：对话记录、状态文件和对话摘要共用同一把锁。"""
     key = str((folder / CHAT_DIR / agent_id).resolve())
     with _locks_guard:
         lock = _locks.get(key)
         if lock is None:
-            lock = threading.Lock()
+            lock = threading.RLock()
             _locks[key] = lock
         return lock
 
@@ -95,7 +96,7 @@ def _write_messages(folder: Path, agent_id: str, messages: list[dict[str, str]])
 
 
 def load_history(folder: Path, agent_id: str) -> list[dict[str, str]]:
-    with _lock_for(folder, agent_id):
+    with agent_lock(folder, agent_id):
         return _read_messages(folder, agent_id)
 
 
@@ -109,7 +110,7 @@ def append_history(
     kind: str | None = None,
     agent_name: str | None = None,
 ) -> list[dict[str, str]]:
-    with _lock_for(folder, agent_id):
+    with agent_lock(folder, agent_id):
         messages = _read_messages(folder, agent_id)
         item: dict[str, str] = {"role": role, "content": content, "time": _now()}
         if turn_id:
@@ -140,7 +141,7 @@ def save_status(
         "updated_at": _now(),
     }
     ensure_novel_alive(folder)
-    with _lock_for(folder, agent_id):
+    with agent_lock(folder, agent_id):
         _atomic_write(
             status_path(folder, agent_id),
             json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
@@ -210,7 +211,7 @@ def _read_status_raw(folder: Path, agent_id: str) -> dict:
 
 
 def is_running(folder: Path, agent_id: str) -> bool:
-    with _lock_for(folder, agent_id):
+    with agent_lock(folder, agent_id):
         return _status_is_active(_read_status_raw(folder, agent_id))
 
 
@@ -230,7 +231,7 @@ def begin_turn(
     同一对话已在生成且未超时时，only_if_idle 为真则返回 False，不写入任何内容。
     """
     ensure_novel_alive(folder)
-    with _lock_for(folder, agent_id):
+    with agent_lock(folder, agent_id):
         if only_if_idle and _status_is_active(_read_status_raw(folder, agent_id)):
             return False
         if user_message is not None:
@@ -275,7 +276,7 @@ def interrupt_unfinished_runs(data_dir: Path) -> int:
         folder = path.parent.parent
         agent_id = path.name[: -len(".status.json")]
         try:
-            with _lock_for(folder, agent_id):
+            with agent_lock(folder, agent_id):
                 if not path.exists():
                     continue
                 try:

@@ -19,6 +19,11 @@ def test_gitignore_excludes_data_secrets_venv_and_cache():
     assert ".env" in text
     assert ".venv/" in text
     assert "__pycache__/" in text
+    # 长期未跟踪的本地目录，避免 git status 噪音。
+    assert ".workbuddy/" in text
+    assert "docs/" in text
+    # PDF 字体不随仓库分发。
+    assert "src/novel_assistant/assets/*.ttf" in text
 
 
 def test_project_is_git_repository():

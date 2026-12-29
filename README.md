@@ -28,6 +28,11 @@
 
 已部署：`https://39.105.54.92/`（阿里云轻量应用服务器；使用 Let's Encrypt IP 地址证书，暂无域名，HTTP 自动跳转 HTTPS；证书由服务器定时任务自动续期，应用会在证书剩余不足 2 天时写服务器告警日志（仅日志，不在页面显示），详见 `deploy/部署说明.md` 第 5.2 节）。
 
+## 部署约束
+
+- 后端只能跑 1 个 worker（systemd 单元里显式写 `--workers 1`，不要改成多 worker）。SSE 流式通道表、登录/注册限流计数、生成线程和对话锁都在进程内存里：多 worker 时页面订阅流式通道会取不到（只能回退轮询）、限流可以按 worker 绕过、每个进程启动时还会把别的进程正在跑的轮次标成「已中断」。
+- PDF 导出用的中文字体不随仓库分发（`NotoSansSC-Regular.ttf` 已移出 git，仅保留 `OFL-NotoSansSC.txt` 许可文本）。部署后要把字体放到服务器固定目录，并用 `NOVEL_PDF_FONT` 指向它（例如 `/usr/local/share/fonts/novel-assistant/NotoSansSC-Regular.ttf`）；没配好时导出 PDF 会返回可读的 503 提示，而不是中文变方块。
+
 ## 本地启动（T1）
 
 ```powershell

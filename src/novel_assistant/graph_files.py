@@ -1,12 +1,24 @@
+import json
+import re
+
+# 模板里的占位符一次性替换，替换进去的内容不会被再次扫描。
+_PLACEHOLDER_RE = re.compile(r"\{(agent_id|agent_name)\}")
+
+
 def render_graph_file(agent_id: str, agent_name: str) -> str:
+    """按模板生成某个智能体自己的 graph 文件。
+
+    名称来自用户输入，可能含引号、反斜杠或换行，必须用 json.dumps 生成合法的
+    Python 字符串字面量；不能直接拼进源码，也不能拼进文档字符串。
+    """
     template = '''# -*- coding: utf-8 -*-
-"""{agent_name} 的 LangGraph 定义。每个智能体各自一份，对话调度会加载并执行本文件。"""
+"""本智能体的 LangGraph 定义。每个智能体各自一份，对话调度会加载并执行本文件。"""
 from typing import Any, TypedDict
 
 from langgraph.graph import END, StateGraph
 
-AGENT_ID = "{agent_id}"
-AGENT_NAME = "{agent_name}"
+AGENT_ID = {agent_id}
+AGENT_NAME = {agent_name}
 RUNTIME_HANDLER = None
 
 
@@ -37,4 +49,8 @@ def build_graph():
 
 graph = build_graph()
 '''
-    return template.replace("{agent_id}", agent_id).replace("{agent_name}", agent_name)
+    literals = {
+        "agent_id": json.dumps(agent_id, ensure_ascii=False),
+        "agent_name": json.dumps(agent_name, ensure_ascii=False),
+    }
+    return _PLACEHOLDER_RE.sub(lambda match: literals[match.group(1)], template)

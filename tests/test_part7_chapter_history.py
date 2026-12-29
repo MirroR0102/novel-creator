@@ -84,7 +84,12 @@ def _file(client, token: str, novel_id: str, path: str) -> str:
     return response.json()["content"]
 
 
-def test_agent_and_manual_writes_keep_previous_versions(client):
+def test_files_api_and_manual_writes_keep_previous_versions(client):
+    """+`PUT /files/{path}` 与章节编辑器都算用户手动写入，来源标签统一为「手动编辑」。
+
+    该接口的来源不再由客户端传的 actor 决定（服务端取当前用户），所以历史版本
+    来源从以前的 agent 改成 manual。
+    """
     token = _login(client)
     novel = _create_novel(client, token)
     path = "章节/第1章.md"
@@ -98,8 +103,8 @@ def test_agent_and_manual_writes_keep_previous_versions(client):
     _put_file(client, token, novel["id"], path, v2)
     versions = _history(client, token, novel["id"], path).json()["versions"]
     assert len(versions) == 1
-    assert versions[0]["source"] == "agent"
-    assert versions[0]["source_label"] == "智能体写入"
+    assert versions[0]["source"] == "manual"
+    assert versions[0]["source_label"] == "手动编辑"
     assert versions[0]["title"] == "第1章 启程"
     assert versions[0]["words"] == count_words(v1)
     detail = _detail(client, token, novel["id"], path, versions[0]["id"]).json()
@@ -161,7 +166,12 @@ def test_restore_writes_old_version_and_saves_current(client):
     chapter = _chapter(client, token, novel["id"], path)
     assert _save(client, token, novel["id"], path, v3, chapter["mtime"]).status_code == 200
     versions = _history(client, token, novel["id"], path).json()["versions"]
-    v1_id = next(item["id"] for item in versions if item["source"] == "agent")
+    # 三次写入都算用户手动写入，来源标签相同，这里按内容定位第一版。
+    v1_id = next(
+        item["id"]
+        for item in versions
+        if _detail(client, token, novel["id"], path, item["id"]).json()["content"] == v1
+    )
     chapter = _chapter(client, token, novel["id"], path)
 
     response = _restore(client, token, novel["id"], path, v1_id, chapter["mtime"])
@@ -277,4 +287,4 @@ def test_frontend_has_history_and_centered_confirm_dialogs():
     assert ".btn.danger" in styles
     assert ".modal-mask" in styles
     assert "place-items: center" in styles
-    assert "novel-assistant-v27" in worker
+    assert "novel-assistant-v28" in worker

@@ -82,3 +82,42 @@ def test_data_dir_can_live_outside_project(tmp_path: Path, monkeypatch: pytest.M
     create_app()
     assert data_dir.is_dir()
     assert (data_dir / "app.db").exists()
+
+
+def test_backup_script_snapshots_sqlite_consistently():
+    """运行中的 WAL 数据库不能直接 tar：要先做一致性快照再打包。"""
+    text = (DEPLOY / "backup.sh").read_text(encoding="utf-8")
+    assert "VACUUM INTO" in text
+    assert "sqlite3" in text
+    assert '"${BASE}/${DB_NAME}-wal"' in text
+    assert "sqlite3.backup" in text or "source.backup(target)" in text
+    # 备份目录、保留策略和文件名格式保持不变。
+    assert "novel-assistant-${STAMP}.tar.gz" in text
+    assert "RETENTION_DAYS" in text
+    assert "mtime" in text
+
+
+def test_service_runs_single_worker_and_docs_explain_why():
+    unit = (DEPLOY / "novel-assistant.service").read_text(encoding="utf-8")
+    assert "--workers 1" in unit
+    docs = (DEPLOY / "部署说明.md").read_text(encoding="utf-8")
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for text in (docs, readme):
+        assert "--workers 1" in text
+        assert "多 worker" in text
+    # 说明必须覆盖受限的三类进程内状态。
+    for needle in ("流式", "限流", "中断"):
+        assert needle in docs
+
+
+def test_env_example_marks_dev_secrets_optional_and_lists_cert_check():
+    text = (ROOT / ".env.example").read_text(encoding="utf-8")
+    assert "JWT_SECRET=\n" in text
+    assert "ENCRYPTION_KEY=\n" in text
+    assert "CERT_CHECK_HOST=" in text
+    assert "CERT_CHECK_PORT=" in text
+    assert "python -m novel_assistant" in text
+    production = (DEPLOY / "env.production.example").read_text(encoding="utf-8")
+    assert "NOVEL_PDF_FONT=" in production
+    assert "CERT_CHECK_HOST=" in production
+

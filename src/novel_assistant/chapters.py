@@ -4,6 +4,7 @@ import json
 import re
 from datetime import datetime
 from pathlib import Path
+from typing import Callable
 
 from novel_assistant.chapter_history import (
     ChapterHistoryError,
@@ -20,6 +21,7 @@ from novel_assistant.workspace import (
     _safe_relative_path,
     append_changelog,
     ensure_novel_alive,
+    file_lock,
 )
 
 SETTINGS_FILE = "写作设置.json"
@@ -30,6 +32,53 @@ MAX_CHAPTER_BYTES = 2 * 1024 * 1024
 
 class ChapterConflictError(WorkspaceError):
     """章节保存冲突：文件已被更新，或写作智能体正在生成。"""
+
+
+def _check_chapter_content(content: str) -> None:
+    if not isinstance(content, str):
+        raise WorkspaceError("章节内容格式不正确")
+    if "\x00" in content:
+        raise WorkspaceError("章节内容包含非法字符")
+    if len(content.encode("utf-8")) > MAX_CHAPTER_BYTES:
+        raise WorkspaceError("章节内容过大（最多 2MB）")
+
+
+def _editable_chapter(relative: str) -> Path:
+    safe = _safe_relative_path(relative)
+    if safe.parts[0] != CHAPTER_DIR or len(safe.parts) != 2 or safe.suffix != ".md":
+        raise WorkspaceError("只能编辑章节文件")
+    if safe.name == TOC_NAME:
+        raise WorkspaceError("目录.md 不能在这里编辑")
+    return safe
+
+
+def _ensure_base_mtime(path: Path, base_mtime: float | None, action: str) -> None:
+    """编辑前比对客户端拿到的 mtime，防止覆盖别人刚写进去的内容。"""
+    if base_mtime is None:
+        return
+    try:
+        base = float(base_mtime)
+    except (TypeError, ValueError):
+        raise WorkspaceError("章节版本信息不正确") from None
+    if abs(path.stat().st_mtime - base) > 1e-6:
+        raise ChapterConflictError(f"这一章刚刚被更新过，请刷新页面查看最新内容后再{action}")
+
+
+def chapter_write_guard(folder: Path, base_mtime: float | None = None) -> Callable[[Path], None]:
+    """给 /files 接口写章节用的冲突检查：写作智能体生成中或版本已过期时抛冲突。
+
+    返回的函数在 workspace 的文件锁内、覆盖之前执行。
+    """
+
+    def guard(path: Path) -> None:
+        ensure_novel_alive(folder)
+        if load_status(folder, "chapters").get("status") == "running":
+            raise ChapterConflictError("「分章节写作」智能体正在生成中，请等它完成后再保存")
+        if base_mtime is not None and path.is_file():
+            _ensure_base_mtime(path, base_mtime, "保存")
+
+    return guard
+
 
 _ARABIC_CHAPTER_RE = re.compile(r"第\s*([0-9]+)\s*章")
 _CHINESE_CHAPTER_RE = re.compile(r"第\s*([零〇一二三四五六七八九十百两]+)\s*章")
@@ -137,35 +186,20 @@ def list_chapters(folder: Path) -> dict:
 def save_chapter_content(folder: Path, relative: str, content: str, base_mtime: float | None = None) -> dict:
     """手动编辑已有章节并写回原文件，返回更新后的章节与全书统计。"""
     ensure_novel_alive(folder)
-    if not isinstance(content, str):
-        raise WorkspaceError("章节内容格式不正确")
-    if "\x00" in content:
-        raise WorkspaceError("章节内容包含非法字符")
-    if len(content.encode("utf-8")) > MAX_CHAPTER_BYTES:
-        raise WorkspaceError("章节内容过大（最多 2MB）")
-    safe = _safe_relative_path(relative)
-    if safe.parts[0] != CHAPTER_DIR or len(safe.parts) != 2 or safe.suffix != ".md":
-        raise WorkspaceError("只能编辑章节文件")
-    if safe.name == TOC_NAME:
-        raise WorkspaceError("目录.md 不能在这里编辑")
+    _check_chapter_content(content)
+    safe = _editable_chapter(relative)
     path = folder / safe
-    if not path.exists() or not path.is_file():
-        raise WorkspaceError("章节不存在或已被删除")
-    if load_status(folder, "chapters").get("status") == "running":
-        raise ChapterConflictError("「分章节写作」智能体正在生成中，请等它完成后再保存")
-    current_mtime = path.stat().st_mtime
-    if base_mtime is not None:
-        try:
-            base = float(base_mtime)
-        except (TypeError, ValueError):
-            raise WorkspaceError("章节版本信息不正确") from None
-        if abs(current_mtime - base) > 1e-6:
-            raise ChapterConflictError("这一章刚刚被更新过，请刷新页面查看最新内容后再编辑")
-    existing = path.read_text(encoding="utf-8", errors="replace")
-    if existing != content:
-        snapshot_version(folder, safe.as_posix(), "manual")
-        atomic_write_text(path, content)
-        append_changelog(folder, "用户", f"手动编辑了 {safe.as_posix()}")
+    with file_lock(folder, safe):
+        if not path.exists() or not path.is_file():
+            raise WorkspaceError("章节不存在或已被删除")
+        if load_status(folder, "chapters").get("status") == "running":
+            raise ChapterConflictError("「分章节写作」智能体正在生成中，请等它完成后再保存")
+        _ensure_base_mtime(path, base_mtime, "编辑")
+        existing = path.read_text(encoding="utf-8", errors="replace")
+        if existing != content:
+            snapshot_version(folder, safe.as_posix(), "manual")
+            atomic_write_text(path, content)
+            append_changelog(folder, "用户", f"手动编辑了 {safe.as_posix()}")
     info = list_chapters(folder)
     item = next((chapter for chapter in info["chapters"] if chapter["path"] == safe.as_posix()), None)
     if item is None:
@@ -216,31 +250,25 @@ def restore_chapter_history(
     ensure_novel_alive(folder)
     safe = _chapter_target(folder, relative)
     path = folder / safe
-    if not path.exists() or not path.is_file():
-        raise WorkspaceError("章节不存在或已被删除")
-    if load_status(folder, "chapters").get("status") == "running":
-        raise ChapterConflictError("「分章节写作」智能体正在生成中，请等它完成后再恢复")
-    current_mtime = path.stat().st_mtime
-    if base_mtime is not None:
+    with file_lock(folder, safe):
+        if not path.exists() or not path.is_file():
+            raise WorkspaceError("章节不存在或已被删除")
+        if load_status(folder, "chapters").get("status") == "running":
+            raise ChapterConflictError("「分章节写作」智能体正在生成中，请等它完成后再恢复")
+        _ensure_base_mtime(path, base_mtime, "恢复")
         try:
-            base = float(base_mtime)
-        except (TypeError, ValueError):
-            raise WorkspaceError("章节版本信息不正确") from None
-        if abs(current_mtime - base) > 1e-6:
-            raise ChapterConflictError("这一章刚刚被更新过，请刷新页面查看最新内容后再恢复")
-    try:
-        version = get_history_version(folder, safe.as_posix(), version_id)
-    except ChapterHistoryError as exc:
-        raise WorkspaceError(exc.message) from None
-    existing = path.read_text(encoding="utf-8", errors="replace")
-    if existing != version["content"]:
-        snapshot_version(folder, safe.as_posix(), "restore")
-        atomic_write_text(path, version["content"])
-        append_changelog(
-            folder,
-            "用户",
-            f"把 {safe.as_posix()} 恢复到 {version['created_at']} 的版本",
-        )
+            version = get_history_version(folder, safe.as_posix(), version_id)
+        except ChapterHistoryError as exc:
+            raise WorkspaceError(exc.message) from None
+        existing = path.read_text(encoding="utf-8", errors="replace")
+        if existing != version["content"]:
+            snapshot_version(folder, safe.as_posix(), "restore")
+            atomic_write_text(path, version["content"])
+            append_changelog(
+                folder,
+                "用户",
+                f"把 {safe.as_posix()} 恢复到 {version['created_at']} 的版本",
+            )
     info = list_chapters(folder)
     item = next((chapter for chapter in info["chapters"] if chapter["path"] == safe.as_posix()), None)
     if item is None:

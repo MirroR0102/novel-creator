@@ -5,9 +5,21 @@ import shutil
 import subprocess
 from zipfile import ZipFile
 
+import pytest
+
 from tests.conftest import auth_header, login, register
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _pdf_font_or_skip() -> Path:
+    """字体已移出仓库：本机没配就跳过需要真实字体的用例，缺字体的报错另有专门用例覆盖。"""
+    from novel_assistant.export_files import PdfFontMissingError, pdf_font_path
+
+    try:
+        return pdf_font_path()
+    except PdfFontMissingError:
+        pytest.skip("本机没有 PDF 中文字体（字体不随仓库分发，可用 NOVEL_PDF_FONT 指定）")
 
 
 def _login(client, username: str = "alice") -> str:
@@ -287,6 +299,7 @@ def _long_outline() -> str:
 
 
 def test_export_pdf_embeds_chinese_font_and_paginates(client):
+    _pdf_font_or_skip()
     token = _login(client, "pdfuser")
     novel = _create_novel(client, token, "PDF之书")
     client.put(
@@ -311,6 +324,7 @@ def test_export_pdf_embeds_chinese_font_and_paginates(client):
 
 
 def test_export_pdf_supports_single_chapter(client):
+    _pdf_font_or_skip()
     token = _login(client, "pdfchapter")
     novel = _create_novel(client, token, "PDF单章")
     client.put(
@@ -330,12 +344,30 @@ def test_export_pdf_supports_single_chapter(client):
 def test_pdf_font_subset_covers_common_chinese():
     from fontTools.ttLib import TTFont
 
-    font_path = ROOT / "src" / "novel_assistant" / "assets" / "NotoSansSC-Regular.ttf"
-    assert font_path.is_file()
+    font_path = _pdf_font_or_skip()
+    # 字体文件本身不进仓库，但许可文本必须跟着代码走。
     assert (ROOT / "src" / "novel_assistant" / "assets" / "OFL-NotoSansSC.txt").is_file()
     cmap = TTFont(font_path).getBestCmap()
     for char in "小说生成助手雪夜林夏第一章大纲人物设定世界观，。！？“”":
         assert ord(char) in cmap, f"字体子集缺少字形：{char}"
+
+
+def test_pdf_font_is_not_tracked_and_env_missing_font_is_readable(client, monkeypatch, tmp_path: Path):
+    """字体不在 git 里；环境变量指错时导出给出可读的中文提示（503，不是 500 或方块）。"""
+    source = (ROOT / ".gitignore").read_text(encoding="utf-8")
+    assert "src/novel_assistant/assets/*.ttf" in source
+    monkeypatch.setenv("NOVEL_PDF_FONT", str(tmp_path / "missing-font.ttf"))
+    token = _login(client, "pdffont")
+    novel = _create_novel(client, token, "缺字体")
+    response = client.get(
+        f"/api/novels/{novel['id']}/export",
+        headers=auth_header(token),
+        params={"format": "pdf"},
+    )
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert "字体" in detail
+    assert "NOVEL_PDF_FONT" in detail
 
 
 def test_requirements_include_fpdf2():

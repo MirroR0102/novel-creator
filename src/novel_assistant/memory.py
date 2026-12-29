@@ -9,11 +9,16 @@ from __future__ import annotations
 
 import json
 import logging
-import threading
 from pathlib import Path
 from typing import Callable
 
-from novel_assistant.conversations import _atomic_write, _read_json_with_retry, chat_path, load_history
+from novel_assistant.conversations import (
+    _atomic_write,
+    _read_json_with_retry,
+    agent_lock,
+    chat_path,
+    load_history,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,19 +39,6 @@ SUMMARY_INPUT_CHARS = 8000
 # 子智能体的中间回复在主对话历史里只保留开头，避免占满窗口。
 SUBAGENT_ENTRY_CHARS = 300
 MEMORY_FILE_SUFFIX = ".memory.json"
-
-_locks: dict[str, threading.Lock] = {}
-_locks_guard = threading.Lock()
-
-
-def _lock_for(folder: Path, agent_id: str) -> threading.Lock:
-    key = str((folder / "对话" / agent_id).resolve())
-    with _locks_guard:
-        lock = _locks.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _locks[key] = lock
-        return lock
 
 
 def memory_path(folder: Path, agent_id: str) -> Path:
@@ -234,9 +226,13 @@ def refresh_summary(
     不调用模型，直接返回 False；摘要生成或写入失败同样返回 False，旧的
     摘要保持不动，不影响当前这一轮。budget 要与 build_history_block 用的一致，
     否则归档边界和实际展示窗口会对不上。
+
+    调模型可能长达 90 秒，而同一把对话锁也被 begin_turn 使用（上一轮刚生成完
+    用户就发下一条消息时会等这把锁）。所以读数据、拼输入在锁内完成，调模型在
+    锁外进行，最后只回到锁内做一次「covered 指针没变才写入」的比较写入。
     """
-    with _lock_for(folder, agent_id):
-        try:
+    try:
+        with agent_lock(folder, agent_id):
             messages = load_history(folder, agent_id)
             memory = _load_memory(folder, agent_id)
             covered = memory["covered"]
@@ -274,12 +270,17 @@ def refresh_summary(
             lines.reverse()
             if not lines:
                 return False
-            reply = complete(_summary_prompt(memory["summary"], "\n".join(lines)))
-            summary = clip_text(str(reply or "").strip(), SUMMARY_CHARS)
-            if not summary:
+            prompt = _summary_prompt(memory["summary"], "\n".join(lines))
+        reply = complete(prompt)
+        summary = clip_text(str(reply or "").strip(), SUMMARY_CHARS)
+        if not summary:
+            return False
+        with agent_lock(folder, agent_id):
+            # 期间另一轮已经更新过摘要就不覆盖，避免把更完整的摘要写回旧内容。
+            if _load_memory(folder, agent_id)["covered"] != covered:
                 return False
             _save_memory(folder, agent_id, summary, start)
-            return True
-        except Exception:  # noqa: BLE001  摘要只是辅助记忆，失败不能影响正常对话
-            logger.warning("更新对话摘要失败：%s", agent_id, exc_info=True)
-            return False
+        return True
+    except Exception:  # noqa: BLE001  摘要只是辅助记忆，失败不能影响正常对话
+        logger.warning("更新对话摘要失败：%s", agent_id, exc_info=True)
+        return False

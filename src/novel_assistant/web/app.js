@@ -2150,7 +2150,18 @@ async function runExport(format, part, label) {
   const params = new URLSearchParams({ format: item.id });
   if (part) params.set("part", part);
   const response = await fetch(`/api/novels/${state.novel.id}/export?${params.toString()}`, { headers: authHeaders() });
-  if (!response.ok) throw new Error("导出失败，请稍后重试");
+  if (!response.ok) {
+    // 导出失败时后端会给出具体原因（例如服务器缺 PDF 中文字体），优先显示它。
+    let message = "导出失败，请稍后重试";
+    try {
+      const payload = await response.json();
+      const detail = payload && payload.detail;
+      if (typeof detail === "string" && detail) message = detail;
+    } catch (err) {
+      // 非 JSON 响应（例如网关错误页）保留通用提示。
+    }
+    throw new Error(message);
+  }
   const blob = await response.blob();
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");

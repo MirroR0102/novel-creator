@@ -17,6 +17,13 @@ htmlcov/
 # 用户数据与小说资料（含数据库）
 data/
 
+# PDF 导出用的中文字体（部署时单独放到服务器，不随仓库分发）
+src/novel_assistant/assets/*.ttf
+
+# 本地个人目录，长期未跟踪，避免 git status 噪音
+.workbuddy/
+docs/
+
 # 密钥与本地环境
 .env
 .env.*
