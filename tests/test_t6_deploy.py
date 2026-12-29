@@ -97,6 +97,28 @@ def test_backup_script_snapshots_sqlite_consistently():
     assert "mtime" in text
 
 
+def test_backup_script_excludes_secret_files_and_restricts_permissions():
+    """密钥（.encryption_key / .jwt_secret）不能进备份，产物只允许管理员读。"""
+    text = (DEPLOY / "backup.sh").read_text(encoding="utf-8")
+    assert "--exclude='.encryption_key'" in text
+    assert "--exclude='.jwt_secret'" in text
+    # 数据目录里的那份也要按 BASE 前缀排除。
+    assert '"${BASE}/.encryption_key"' in text
+    assert '"${BASE}/.jwt_secret"' in text
+    # 打包后复查产物，发现密钥就删掉这次备份。
+    assert "tar -tzf" in text
+    assert "encryption_key|jwt_secret" in text
+    # 权限：目录 700、文件 600。
+    assert "umask 077" in text
+    assert 'chmod 700 "${BACKUP_ROOT}"' in text
+    assert 'chmod 600 "${TARGET}"' in text
+
+    docs = (DEPLOY / "部署说明.md").read_text(encoding="utf-8")
+    assert ".encryption_key" in docs
+    assert "无法解密" in docs
+    assert "重新" in docs
+
+
 def test_service_runs_single_worker_and_docs_explain_why():
     unit = (DEPLOY / "novel-assistant.service").read_text(encoding="utf-8")
     assert "--workers 1" in unit

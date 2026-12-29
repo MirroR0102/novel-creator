@@ -30,6 +30,12 @@ def _create_novel(client, token: str, title: str = "加固测试") -> dict:
 
 def _put_file(client, token: str, novel_id: str, path: str, content: str, **extra):
     payload = {"content": content, "summary": f"写入 {path}"}
+    if "base_mtime" not in extra and path.startswith("章节/"):
+        # 覆盖已有章节必须带 base_mtime；新建章节还查不到，自然不传。
+        listing = client.get(f"/api/novels/{novel_id}/chapters", headers=auth_header(token))
+        existing = next((item for item in listing.json().get("chapters", []) if item["path"] == path), None)
+        if existing is not None:
+            payload["base_mtime"] = existing["mtime"]
     payload.update(extra)
     return client.put(
         f"/api/novels/{novel_id}/files/{path}",

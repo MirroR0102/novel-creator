@@ -2085,16 +2085,15 @@ async function importSharedFile(event) {
   }
 }
 
+const EXPORT_TIMEOUT_MS = 120000;
+
+function exportFormatShort(item) {
+  return item.label.replace(/（.*?）$/, "");
+}
+
 async function openExportDialog() {
   closeExistingModal("#export-dialog");
-  let chapters = [];
-  try {
-    const info = await api(`/api/novels/${state.novel.id}/chapters`, { headers: authHeaders() });
-    chapters = info.chapters || [];
-  } catch (err) {
-    chapters = [];
-  }
-  let format = EXPORT_FORMATS[0].id;
+  // 先立刻把弹窗放出来，章节列表回来再填：点「导出」不能像没反应。
   const mask = $(
     `<div class="modal-mask" id="export-dialog" role="dialog" aria-modal="true" aria-label="导出小说">
       <div class="modal-card stack">
@@ -2108,9 +2107,13 @@ async function openExportDialog() {
           <label>导出内容
             <select id="export-scope">
               <option value="">整本小说</option>
-              ${chapters.map((chapter) => `<option value="${escapeHtml(chapter.path)}" data-label="${escapeHtml(chapter.name)}">${escapeHtml(chapter.name)}</option>`).join("")}
             </select>
           </label>
+          <p class="muted export-scope-hint" data-scope-hint>正在加载章节列表…</p>
+        </div>
+        <div class="export-status" data-status hidden>
+          <span data-status-text></span>
+          <div class="export-progress" role="progressbar" aria-label="导出中"></div>
         </div>
         <div class="error" data-error></div>
         <div class="row modal-actions">
@@ -2122,14 +2125,26 @@ async function openExportDialog() {
   );
   document.body.appendChild(mask);
   const formatSelect = mask.querySelector("#export-format");
+  const scopeSelect = mask.querySelector("#export-scope");
+  const scopeHint = mask.querySelector("[data-scope-hint]");
   const startBtn = mask.querySelector("#export-start");
   const errorNode = mask.querySelector("[data-error]");
-  formatSelect.value = format;
+  const statusNode = mask.querySelector("[data-status]");
+  const statusText = mask.querySelector("[data-status-text]");
+  let closed = false;
+  let controller = null;
   const onKey = (event) => {
     if (event.key === "Escape") close();
   };
+  // 取消只有一个入口：按钮、Esc、点遮罩都走这里，进行中的请求立刻中止。
   const close = () => {
+    if (closed) return;
+    closed = true;
     document.removeEventListener("keydown", onKey);
+    if (controller) {
+      controller.abort();
+      controller = null;
+    }
     mask.remove();
   };
   mask._close = close;
@@ -2138,50 +2153,107 @@ async function openExportDialog() {
     if (event.target === mask) close();
   });
   mask.querySelector("#export-cancel").addEventListener("click", close);
+
+  try {
+    const info = await api(`/api/novels/${state.novel.id}/chapters`, { headers: authHeaders() });
+    if (closed) return;
+    const chapters = info.chapters || [];
+    scopeSelect.insertAdjacentHTML(
+      "beforeend",
+      chapters
+        .map(
+          (chapter) =>
+            `<option value="${escapeHtml(chapter.path)}" data-label="${escapeHtml(chapter.name)}">${escapeHtml(chapter.name)}</option>`
+        )
+        .join("")
+    );
+    if (chapters.length) {
+      scopeHint.hidden = true;
+    } else {
+      scopeHint.textContent = "还没有章节，可以导出整本小说。";
+    }
+  } catch (err) {
+    if (closed) return;
+    // 章节列表失败不影响导出整本。
+    scopeHint.hidden = false;
+    scopeHint.textContent = "章节列表没加载出来，仍可导出整本小说。";
+  }
+
   startBtn.addEventListener("click", async () => {
-    const scope = mask.querySelector("#export-scope");
-    const part = scope.value;
-    const label = part ? scope.selectedOptions[0].dataset.label : "";
-    startBtn.disabled = true;
+    if (controller) return;
+    const part = scopeSelect.value;
+    const label = part ? scopeSelect.selectedOptions[0].dataset.label : "";
+    const item = EXPORT_FORMATS.find((entry) => entry.id === formatSelect.value) || EXPORT_FORMATS[0];
     errorNode.textContent = "";
+    startBtn.disabled = true;
+    statusText.textContent = `正在生成 ${exportFormatShort(item)}…`;
+    statusNode.hidden = false;
+    controller = new AbortController();
     try {
-      await runExport(formatSelect.value, part, label);
+      await runExport(item.id, part, label, { controller });
+      controller = null;
+      statusNode.hidden = true;
       close();
+      showToast("已开始下载，请查看浏览器的下载记录");
     } catch (err) {
-      errorNode.textContent = err.message || "导出失败";
+      // 用户自己取消（Esc / 遮罩 / 取消按钮）不报错。
+      if (closed || (err && err.name === "AbortError")) return;
+      controller = null;
+      statusNode.hidden = true;
       startBtn.disabled = false;
+      const message = err.message || "导出失败";
+      // 弹窗还在就写在弹窗里；已经被关掉时写到当前页面的错误区，不能写进已移除的节点。
+      if (errorNode.isConnected) errorNode.textContent = message;
+      else setError(message);
     }
   });
 }
 
-async function runExport(format, part, label) {
+async function runExport(format, part, label, { controller = null } = {}) {
   const item = EXPORT_FORMATS.find((entry) => entry.id === format) || EXPORT_FORMATS[0];
   const params = new URLSearchParams({ format: item.id });
   if (part) params.set("part", part);
-  const response = await fetch(`/api/novels/${state.novel.id}/export?${params.toString()}`, { headers: authHeaders() });
-  if (!response.ok) {
-    // 导出失败时后端会给出具体原因（例如服务器缺 PDF 中文字体），优先显示它。
-    let message = "导出失败，请稍后重试";
-    try {
-      const payload = await response.json();
-      const detail = payload && payload.detail;
-      if (typeof detail === "string" && detail) message = detail;
-    } catch (err) {
-      // 非 JSON 响应（例如网关错误页）保留通用提示。
+  const active = controller || new AbortController();
+  let timedOut = false;
+  // PDF 等格式可能生成很久：超时后提示失败并恢复按钮，不让界面一直卡在进行中。
+  const timer = setTimeout(() => {
+    timedOut = true;
+    active.abort();
+  }, EXPORT_TIMEOUT_MS);
+  try {
+    const response = await fetch(`/api/novels/${state.novel.id}/export?${params.toString()}`, {
+      headers: authHeaders(),
+      signal: active.signal,
+    });
+    if (!response.ok) {
+      // 导出失败时后端会给出具体原因（例如服务器缺 PDF 中文字体），优先显示它。
+      let message = "导出失败，请稍后重试";
+      try {
+        const payload = await response.json();
+        const detail = payload && payload.detail;
+        if (typeof detail === "string" && detail) message = detail;
+      } catch (err) {
+        // 非 JSON 响应（例如网关错误页）保留通用提示。
+      }
+      throw new Error(message);
     }
-    throw new Error(message);
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    const suffix = part ? ` · ${label || part.split("/").pop().replace(/\.md$/, "")}` : "";
+    link.href = url;
+    link.download = `${state.novel.title}${suffix}.${item.ext}`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    // 延迟释放，避免部分浏览器（尤其 Safari/iOS）下载还没开始就失效。
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  } catch (err) {
+    if (timedOut) throw new Error(`导出超时（超过 ${EXPORT_TIMEOUT_MS / 1000} 秒），请稍后重试`);
+    throw err;
+  } finally {
+    clearTimeout(timer);
   }
-  const blob = await response.blob();
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  const suffix = part ? ` · ${label || part.split("/").pop().replace(/\.md$/, "")}` : "";
-  link.href = url;
-  link.download = `${state.novel.title}${suffix}.${item.ext}`;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  // 延迟释放，避免部分浏览器（尤其 Safari/iOS）下载还没开始就失效。
-  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 function openFileHistoryDialog(path) {

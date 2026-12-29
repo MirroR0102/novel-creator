@@ -488,6 +488,27 @@ label.btn { display: inline-flex; align-items: center; cursor: pointer; }
 .confirm-card { width: min(400px, 100%); }
 .confirm-message { margin: 0; line-height: 1.7; color: var(--ink); overflow-wrap: anywhere; }
 .confirm-actions { justify-content: flex-end; }
+/* 导出进行中：不确定进度条，等接口返回前给明确反馈 */
+.export-scope-hint { margin: 0; font-size: 12.5px; }
+.export-status { display: flex; flex-direction: column; gap: 8px; font-size: 13px; color: var(--ink-soft); }
+.export-status[hidden] { display: none; }
+.export-progress { height: 6px; border-radius: 999px; background: var(--sidebar); overflow: hidden; position: relative; }
+.export-progress::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 40%;
+  border-radius: 999px;
+  background: var(--accent);
+  animation: export-slide 1.1s ease-in-out infinite;
+}
+@keyframes export-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(250%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .export-progress::after { animation-duration: 2.4s; }
+}
 .btn.danger { background: var(--danger); border-color: var(--danger); color: #ffffff; }
 .btn.danger:hover { background: var(--danger-hover); border-color: var(--danger-hover); }
 

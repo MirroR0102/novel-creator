@@ -367,12 +367,17 @@ def update_file(
     """整篇覆盖共享资料或章节。
 
     来源（改动记录的 actor / 历史版本标签）一律由服务端决定，不接受客户端传入；
-    章节文件走和章节编辑器一样的冲突检查（写作智能体生成中、base_mtime 已过期）。
+    章节文件走和章节编辑器一样的冲突检查（写作智能体生成中、base_mtime 已过期），
+    覆盖已有章节时还必须带上 base_mtime，避免用旧内容盖掉别人刚写的正文。
     """
     novel = _owned_novel(novel_id, current_user, db)
     folder = _folder(request, current_user, novel)
     try:
-        guard = chapter_write_guard(folder, payload.base_mtime) if chapter_relative(file_path) else None
+        guard = (
+            chapter_write_guard(folder, payload.base_mtime, require_mtime=True)
+            if chapter_relative(file_path)
+            else None
+        )
         content = write_shared_file(
             folder,
             file_path,
@@ -724,13 +729,19 @@ async def import_file(
     if too_large and len(content.encode("utf-8")) > limit:
         raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=too_large)
     try:
+        folder = _folder(request, current_user, novel)
+        # 导入到章节文件时也要走章节写入检查：写作智能体正在生成时不能覆盖。
+        guard = chapter_write_guard(folder) if chapter_relative(target) else None
         saved = write_shared_file(
-            _folder(request, current_user, novel),
+            folder,
             target,
             content,
             "导入",
             f"从文件 {file.filename or '未命名'} 导入到 {target}",
+            guard=guard,
         )
+    except ChapterConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message) from None
     except WorkspaceError as exc:
         _raise_workspace(exc)
     return NovelFilePublic(path=target, content=saved)

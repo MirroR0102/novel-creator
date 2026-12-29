@@ -64,9 +64,17 @@ def _ensure_base_mtime(path: Path, base_mtime: float | None, action: str) -> Non
         raise ChapterConflictError(f"这一章刚刚被更新过，请刷新页面查看最新内容后再{action}")
 
 
-def chapter_write_guard(folder: Path, base_mtime: float | None = None) -> Callable[[Path], None]:
+def chapter_write_guard(
+    folder: Path,
+    base_mtime: float | None = None,
+    *,
+    require_mtime: bool = False,
+) -> Callable[[Path], None]:
     """给 /files 接口写章节用的冲突检查：写作智能体生成中或版本已过期时抛冲突。
 
+    require_mtime=True 时，覆盖已存在的章节必须带 base_mtime：不带就无法发现
+    客户端读到旧版本之后的并发写入，宁可拒绝也不覆盖。新建章节不受影响；
+    目录.md 由系统按章节列表重建，不算可编辑章节，也不要求 mtime。
     返回的函数在 workspace 的文件锁内、覆盖之前执行。
     """
 
@@ -74,8 +82,13 @@ def chapter_write_guard(folder: Path, base_mtime: float | None = None) -> Callab
         ensure_novel_alive(folder)
         if load_status(folder, "chapters").get("status") == "running":
             raise ChapterConflictError("「分章节写作」智能体正在生成中，请等它完成后再保存")
-        if base_mtime is not None and path.is_file():
-            _ensure_base_mtime(path, base_mtime, "保存")
+        if not path.is_file():
+            return
+        if base_mtime is None:
+            if require_mtime and path.name != TOC_NAME:
+                raise WorkspaceError("这一章已经存在，请刷新页面后再修改")
+            return
+        _ensure_base_mtime(path, base_mtime, "保存")
 
     return guard
 

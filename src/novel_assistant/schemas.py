@@ -91,7 +91,8 @@ class NovelFileUpdate(BaseModel):
     # 章节正文的写入上限是 2MB，这里用同一上限，避免绕过章节接口写超长内容。
     content: str = Field(max_length=2 * 1024 * 1024)
     summary: str = Field(min_length=1, max_length=500)
-    # 章节文件可选传当前版本 mtime；服务端据此做「文件已被更新」的冲突检查。
+    # 章节文件用当前版本 mtime 做「文件已被更新」的冲突检查：新建章节可以不传，
+    # 覆盖已有章节必须传，否则服务端拒绝写入（避免用旧内容盖掉刚写进去的正文）。
     base_mtime: float | None = None
 
     @field_validator("content")

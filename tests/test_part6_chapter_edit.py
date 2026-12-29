@@ -20,10 +20,17 @@ def _create_novel(client, token: str, title: str = "编辑测试"):
 
 
 def _put_file(client, token: str, novel_id: str, path: str, content: str):
+    payload = {"content": content, "actor": "测试", "summary": f"写入 {path}"}
+    if path.startswith("章节/"):
+        # 覆盖已有章节必须带 base_mtime；新建章节还查不到，自然不传。
+        listing = client.get(f"/api/novels/{novel_id}/chapters", headers=auth_header(token))
+        existing = next((item for item in listing.json().get("chapters", []) if item["path"] == path), None)
+        if existing is not None:
+            payload["base_mtime"] = existing["mtime"]
     response = client.put(
         f"/api/novels/{novel_id}/files/{path}",
         headers=auth_header(token),
-        json={"content": content, "actor": "测试", "summary": f"写入 {path}"},
+        json=payload,
     )
     assert response.status_code == 200
     return response.json()
@@ -196,4 +203,4 @@ def test_frontend_has_chapter_editor():
     assert "base_mtime" in script
     assert ".chapter-editor" in styles
     assert ".toast" in styles
-    assert "novel-assistant-v29" in worker
+    assert "novel-assistant-v30" in worker
