@@ -110,6 +110,8 @@ function confirmDialog({ title = "请确认", message = "", confirmText = "确�
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const ALLOWED_IMPORT_SUFFIXES = [".txt", ".md", ".markdown"];
+// 这三份核心设定会被智能体整篇覆盖，后端为它们保留最近 10 个历史版本。
+const SNAPSHOT_FILES = ["大纲.md", "世界观.md", "人物设定.md"];
 
 function authHeaders(extra = {}) {
   const headers = { ...extra };
@@ -2001,10 +2003,13 @@ async function renderFiles(main) {
       <article class="file-article md-body" id="file-article"></article>
       <div class="file-actions row">
         <label class="btn secondary">上传导入<input id="import-file" type="file" accept=".txt,.md,.markdown,text/plain,text/markdown" hidden /></label>
+        ${SNAPSHOT_FILES.includes(state.filePath) ? '<button class="btn secondary" id="file-history" type="button">历史版本</button>' : ""}
         <span class="muted">资料只读显示；支持上传 txt / md 文本文件，单个不超过 10MB。</span>
       </div>
     </div>
   `;
+  const historyBtn = body.querySelector("#file-history");
+  if (historyBtn) historyBtn.addEventListener("click", () => openFileHistoryDialog(state.filePath));
   fillMarkdown(body.querySelector("#file-article"), shared.files[state.filePath] || "");
   body.querySelector("#import-file").addEventListener("change", async (event) => {
     const file = event.target.files[0];
@@ -2023,7 +2028,7 @@ async function renderFiles(main) {
     const target = state.filePath === "改动记录.md" ? "大纲.md" : state.filePath;
     const ok = await confirmDialog({
       title: "覆盖导入",
-      message: `上传的文件会替换「${target}」当前的全部内容，原内容只保留一条改动记录，不能恢复。确定继续吗？`,
+      message: `上传的文件会替换「${target}」当前的全部内容，原内容会先保存为该文件的历史版本。确定继续吗？`,
       confirmText: "覆盖导入",
       cancelText: "取消",
       danger: true,
@@ -2043,6 +2048,153 @@ async function renderFiles(main) {
       setError(err.message);
     }
   });
+}
+
+function openFileHistoryDialog(path) {
+  closeExistingModal("#file-history-dialog");
+  const fileName = path.split("/").pop();
+  const mask = $(
+    `<div class="modal-mask" id="file-history-dialog" role="dialog" aria-modal="true" aria-label="${escapeHtml(fileName)} 历史版本">
+      <div class="modal-card stack history-modal">
+        <h3>${escapeHtml(fileName)} · 历史版本</h3>
+        <p class="muted">每次智能体写入、手动保存、导入或恢复前的旧内容都会保存在这里，每个文件保留最近 10 个版本。</p>
+        <div class="history-cols">
+          <div class="history-list" id="file-history-list"></div>
+          <div class="history-pane" id="file-history-pane">
+            <div class="hist-pane-head">
+              <div class="hist-pane-meta" id="file-history-meta"></div>
+              <button class="btn secondary" id="file-history-restore" type="button" disabled>恢复此版本</button>
+            </div>
+            <article class="file-article md-body history-preview" id="file-history-preview"><p class="muted">从左侧选择一个版本查看内容。</p></article>
+          </div>
+        </div>
+        <div class="error" data-error></div>
+        <div class="row modal-actions">
+          <button class="btn secondary" id="file-history-close" type="button">关闭</button>
+        </div>
+      </div>
+    </div>`
+  );
+  document.body.appendChild(mask);
+  const onKey = (event) => {
+    if (event.key === "Escape") close();
+  };
+  const close = () => {
+    document.removeEventListener("keydown", onKey);
+    mask.remove();
+  };
+  mask._close = close;
+  document.addEventListener("keydown", onKey);
+  mask.addEventListener("click", (event) => {
+    if (event.target === mask) close();
+  });
+  mask.querySelector("#file-history-close").addEventListener("click", close);
+
+  const list = mask.querySelector("#file-history-list");
+  const pane = mask.querySelector("#file-history-pane");
+  const preview = mask.querySelector("#file-history-preview");
+  const meta = mask.querySelector("#file-history-meta");
+  const restoreBtn = mask.querySelector("#file-history-restore");
+  const errorNode = mask.querySelector("[data-error]");
+  let selected = null;
+  let versions = [];
+  const novelId = state.novel ? state.novel.id : "";
+
+  const selectVersion = async (version, item) => {
+    selected = version;
+    list.querySelectorAll(".history-item").forEach((node) => node.classList.toggle("selected", node === item));
+    restoreBtn.disabled = true;
+    errorNode.textContent = "";
+    meta.textContent = "正在读取…";
+    preview.innerHTML = '<p class="muted">正在读取…</p>';
+    try {
+      const detail = await api(
+        `/api/novels/${novelId}/files/history/${encodeURIComponent(version.id)}?path=${encodeURIComponent(path)}`,
+        { headers: authHeaders() }
+      );
+      if (selected !== version || !preview.isConnected) return;
+      meta.textContent = `${version.created_at} · ${version.source_label} · ${formatNumber(version.words)} 字`;
+      fillMarkdown(preview, detail.content || "");
+      restoreBtn.disabled = false;
+    } catch (err) {
+      if (selected !== version || !preview.isConnected) return;
+      meta.textContent = "";
+      preview.innerHTML = '<p class="muted">读取历史版本失败。</p>';
+      errorNode.textContent = err.message || "读取历史版本失败";
+    }
+  };
+
+  const restoreVersion = async () => {
+    const version = selected;
+    if (!version) return;
+    const first = await confirmDialog({
+      title: "恢复历史版本",
+      message: `确定把「${fileName}」恢复到 ${version.created_at}（${version.source_label}，${formatNumber(version.words)} 字）的版本吗？当前内容会先保存到历史记录。`,
+      confirmText: "下一步",
+      cancelText: "取消",
+    });
+    if (!first) return;
+    const second = await confirmDialog({
+      title: "再次确认恢复",
+      message: `恢复后，「${fileName}」当前内容会被 ${version.created_at} 的版本覆盖。确定继续吗？`,
+      confirmText: "确认恢复",
+      cancelText: "再想想",
+      danger: true,
+    });
+    if (!second) return;
+    if (!restoreBtn.isConnected) return;
+    restoreBtn.disabled = true;
+    errorNode.textContent = "";
+    try {
+      await api(`/api/novels/${novelId}/files/history/${encodeURIComponent(version.id)}/restore`, {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ path }),
+      });
+      close();
+      await renderShell();
+      showToast(`已恢复到 ${version.created_at} 的版本`);
+    } catch (err) {
+      restoreBtn.disabled = false;
+      errorNode.textContent = err.message || "恢复失败";
+    }
+  };
+  restoreBtn.addEventListener("click", restoreVersion);
+
+  api(`/api/novels/${novelId}/files/history?path=${encodeURIComponent(path)}`, { headers: authHeaders() })
+    .then((data) => {
+      if (!mask.isConnected) return;
+      versions = data.versions || [];
+      if (!versions.length) {
+        list.innerHTML = `<div class="empty chapter-empty">这个文件还没有历史版本。每次智能体写入、手动保存或导入前，旧内容都会自动保存在这里。</div>`;
+        pane.hidden = true;
+        return;
+      }
+      versions.forEach((version, index) => {
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "history-item";
+        item.innerHTML = `
+          <span class="history-item-main">
+            <span class="history-item-title">${escapeHtml(version.title || fileName)}</span>
+            <span class="history-item-meta">
+              <span class="history-tag">${escapeHtml(version.source_label)}</span>
+              <span>${escapeHtml(version.created_at)}</span>
+              <span>${formatNumber(version.words)} 字</span>
+            </span>
+          </span>
+        `;
+        item.addEventListener("click", () => selectVersion(version, item));
+        list.appendChild(item);
+        if (index === 0) selectVersion(version, item);
+      });
+    })
+    .catch((err) => {
+      if (!mask.isConnected) return;
+      errorNode.textContent = err.message || "读取历史版本失败";
+      list.innerHTML = `<div class="empty chapter-empty">历史版本读取失败。</div>`;
+      pane.hidden = true;
+    });
 }
 
 

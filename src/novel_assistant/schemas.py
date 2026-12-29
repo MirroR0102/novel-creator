@@ -303,3 +303,22 @@ class ChapterRestoreRequest(BaseModel):
 
 class ChapterRestoreResponse(ChapterSaveResponse):
     restored: ChapterVersionItem
+
+
+class NovelFileHistoryList(BaseModel):
+    path: str
+    versions: list[ChapterVersionItem]
+
+
+class NovelFileVersionDetail(ChapterVersionItem):
+    content: str
+
+
+class NovelFileRestoreRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=300)
+
+
+class NovelFileRestoreResponse(BaseModel):
+    path: str
+    content: str
+    restored: ChapterVersionItem

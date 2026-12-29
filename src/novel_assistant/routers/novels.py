@@ -45,8 +45,12 @@ from novel_assistant.schemas import (
     GeneratePromptRequest,
     GeneratePromptResponse,
     NovelCreateRequest,
+    NovelFileHistoryList,
     NovelFilePublic,
+    NovelFileRestoreRequest,
+    NovelFileRestoreResponse,
     NovelFileUpdate,
+    NovelFileVersionDetail,
     NovelPublic,
 )
 from novel_assistant.workspace import (
@@ -54,10 +58,13 @@ from novel_assistant.workspace import (
     add_custom_agent,
     bootstrap_novel,
     delete_novel_workspace,
+    list_file_history,
     load_registry,
+    read_file_history,
     read_for_agent,
     read_text,
     resolve_novel_path,
+    restore_file_history,
     write_shared_file,
 )
 
@@ -242,6 +249,66 @@ def get_shared(
     except WorkspaceError as exc:
         _raise_workspace(exc)
     raise HTTPException(status_code=500, detail="无法读取共享资料")
+
+
+@router.get("/{novel_id}/files/history", response_model=NovelFileHistoryList)
+def get_file_history(
+    novel_id: str,
+    request: Request,
+    path: str = Query(min_length=1, max_length=300),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """列出三份核心设定文件保存过的历史版本（新的在前）。"""
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        return list_file_history(_folder(request, current_user, novel), path)
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    raise HTTPException(status_code=500, detail="无法读取历史版本")
+
+
+@router.get("/{novel_id}/files/history/{version_id}", response_model=NovelFileVersionDetail)
+def get_file_history_version(
+    novel_id: str,
+    version_id: str,
+    request: Request,
+    path: str = Query(min_length=1, max_length=300),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """读取核心设定文件某个历史版本的正文，用于预览。"""
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        return read_file_history(_folder(request, current_user, novel), path, version_id)
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    raise HTTPException(status_code=500, detail="无法读取历史版本")
+
+
+@router.post(
+    "/{novel_id}/files/history/{version_id}/restore",
+    response_model=NovelFileRestoreResponse,
+)
+def restore_file_history_version(
+    novel_id: str,
+    version_id: str,
+    payload: NovelFileRestoreRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """把核心设定文件恢复到某个历史版本；恢复前把当前内容也存入历史。"""
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        return restore_file_history(
+            _folder(request, current_user, novel),
+            payload.path,
+            version_id,
+        )
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    raise HTTPException(status_code=500, detail="无法恢复历史版本")
 
 
 @router.get("/{novel_id}/files/{file_path:path}", response_model=NovelFilePublic)

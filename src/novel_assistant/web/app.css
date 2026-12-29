@@ -545,6 +545,11 @@ label.btn { display: inline-flex; align-items: center; }
   .history-pane { width: 100%; }
 }
 
+/* 核心设定文件历史版本弹窗 */
+.history-modal { width: min(920px, 96vw); max-height: 88vh; overflow: auto; }
+.history-modal .history-list { max-height: 52vh; overflow: auto; }
+.history-modal .history-preview { max-height: 52vh; overflow: auto; }
+
 /* 章节在线编辑 */
 .chapter-editor { display: flex; flex-direction: column; gap: 10px; }
 .chapter-editor textarea { min-height: 58vh; font-family: var(--serif); font-size: 16px; line-height: 1.85; resize: vertical; }

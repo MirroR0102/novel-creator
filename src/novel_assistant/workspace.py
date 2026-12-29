@@ -8,7 +8,15 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from novel_assistant.chapter_history import atomic_write_text, snapshot_chapter, source_for_actor
+from novel_assistant.chapter_history import (
+    SHARED_VERSION_FILES,
+    ChapterHistoryError,
+    atomic_write_text,
+    get_history_version,
+    list_history,
+    snapshot_version,
+    source_for_actor,
+)
 from novel_assistant.graph_files import render_graph_file
 from novel_assistant.prompts import BUILTIN_AGENTS, main_agent_record
 from novel_assistant.storage import ensure_novel_dir, novel_dir
@@ -216,12 +224,71 @@ def write_shared_file(folder: Path, relative: str, content: str, actor: str, sum
             previous = None
         if previous is not None and previous != content:
             try:
-                snapshot_chapter(folder, safe.as_posix(), source_for_actor(actor))
+                snapshot_version(folder, safe.as_posix(), source_for_actor(actor))
             except Exception:
                 logger.warning("保存章节历史版本失败：%s", safe.as_posix(), exc_info=True)
     atomic_write_text(path, content)
     append_changelog(folder, actor.strip() or "未知", summary.strip() or f"更新了 {safe.as_posix()}")
     return path.read_text(encoding="utf-8")
+
+
+def _version_target(relative: str) -> Path:
+    """三份核心设定文件才有历史版本；改动记录、登记表、章节走各自的接口。"""
+    safe = _safe_relative_path(relative)
+    if safe.as_posix() not in SHARED_VERSION_FILES:
+        raise WorkspaceError("只有大纲、世界观、人物设定保留历史版本")
+    return safe
+
+
+def list_file_history(folder: Path, relative: str) -> dict:
+    """列出核心设定文件保存过的历史版本（新的在前）。"""
+    ensure_novel_alive(folder)
+    safe = _version_target(relative)
+    try:
+        versions = list_history(folder, safe.as_posix())
+    except ChapterHistoryError as exc:
+        raise WorkspaceError(exc.message) from None
+    return {"path": safe.as_posix(), "versions": versions}
+
+
+def read_file_history(folder: Path, relative: str, version_id: str) -> dict:
+    """读取某个历史版本的正文，用于预览。"""
+    ensure_novel_alive(folder)
+    safe = _version_target(relative)
+    try:
+        return get_history_version(folder, safe.as_posix(), version_id)
+    except ChapterHistoryError as exc:
+        raise WorkspaceError(exc.message) from None
+
+
+def restore_file_history(folder: Path, relative: str, version_id: str) -> dict:
+    """把核心设定文件恢复到某个历史版本；恢复前把当前内容也存入历史。"""
+    ensure_novel_alive(folder)
+    safe = _version_target(relative)
+    try:
+        version = get_history_version(folder, safe.as_posix(), version_id)
+    except ChapterHistoryError as exc:
+        raise WorkspaceError(exc.message) from None
+    path = folder / safe
+    current = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+    if current != version["content"]:
+        if path.is_file():
+            snapshot_version(folder, safe.as_posix(), "restore")
+        atomic_write_text(path, version["content"])
+        append_changelog(
+            folder,
+            "用户",
+            f"把 {safe.as_posix()} 恢复到 {version['created_at']} 的版本",
+        )
+    restored = {
+        key: version[key]
+        for key in ("id", "created_at", "source", "source_label", "title", "words")
+    }
+    return {
+        "path": safe.as_posix(),
+        "content": path.read_text(encoding="utf-8"),
+        "restored": restored,
+    }
 
 
 def read_for_agent(folder: Path, reader: str) -> dict:

@@ -12,6 +12,9 @@ HISTORY_DIR = ".历史"
 TOC_NAME = "目录.md"
 MAX_VERSIONS = 10
 MAX_HISTORY_BYTES = 2 * 1024 * 1024
+# 三份核心设定文件同样会被智能体整篇覆盖（提示词要求返回「完整新内容」），
+# 覆盖后没有原文就找不回来，所以和章节一样保存历史版本。
+SHARED_VERSION_FILES = ("大纲.md", "世界观.md", "人物设定.md")
 
 SOURCE_LABELS = {
     "manual": "手动编辑",
@@ -63,14 +66,16 @@ def atomic_write_text(path: Path, text: str) -> None:
             time.sleep(0.02)
 
 
-def _chapter_relative(relative: str) -> Path | None:
-    """只接受 章节/*.md（不含目录.md），其余返回 None。"""
+def _version_relative(relative: str) -> Path | None:
+    """只接受 章节/*.md（不含目录.md）与三份核心设定文件，其余返回 None。"""
     cleaned = str(relative or "").replace("\\", "/").strip().lstrip("/")
     if not cleaned:
         return None
     candidate = Path(cleaned)
     if ".." in candidate.parts:
         return None
+    if candidate.as_posix() in SHARED_VERSION_FILES:
+        return candidate
     if len(candidate.parts) != 2 or candidate.parts[0] != CHAPTER_DIR:
         return None
     if candidate.suffix != ".md" or candidate.name == TOC_NAME:
@@ -92,7 +97,9 @@ def _history_dir(folder: Path, relative: Path) -> Path:
     stem = relative.stem
     safe = re.sub(r"[^0-9A-Za-z_\-\u4e00-\u9fff]", "_", stem).strip("_") or "chapter"
     digest = hashlib.sha1(stem.encode("utf-8")).hexdigest()[:8]
-    return folder / CHAPTER_DIR / HISTORY_DIR / f"{safe}-{digest}"
+    # 章节历史放在 章节/.历史 下；核心设定文件的历史放在小说根目录的 .历史 下。
+    base = folder if relative.as_posix() in SHARED_VERSION_FILES else folder / CHAPTER_DIR
+    return base / HISTORY_DIR / f"{safe}-{digest}"
 
 
 def _version_files(folder: Path, relative: Path) -> list[Path]:
@@ -130,9 +137,9 @@ def _prune(folder: Path, relative: Path) -> None:
         stale.unlink(missing_ok=True)
 
 
-def snapshot_chapter(folder: Path, relative: str, source: str = "agent") -> dict | None:
-    """把章节当前内容保存为一个历史版本；非章节文件或内容未变化时返回 None。"""
-    target = _chapter_relative(relative)
+def snapshot_version(folder: Path, relative: str, source: str = "agent") -> dict | None:
+    """把文件当前内容保存为一个历史版本；不支持的文件或内容未变化时返回 None。"""
+    target = _version_relative(relative)
     if target is None:
         return None
     chapter_path = folder / target
@@ -167,10 +174,10 @@ def snapshot_chapter(folder: Path, relative: str, source: str = "agent") -> dict
 
 
 def list_history(folder: Path, relative: str) -> list[dict]:
-    """返回某章的历史版本列表，新的在前。"""
-    target = _chapter_relative(relative)
+    """返回某个章节/设定文件的历史版本列表，新的在前。"""
+    target = _version_relative(relative)
     if target is None:
-        raise ChapterHistoryError("只能查看章节文件的历史记录")
+        raise ChapterHistoryError("只能查看章节文件或核心设定文件的历史记录")
     items: list[dict] = []
     for path in reversed(_version_files(folder, target)):
         try:
@@ -183,9 +190,9 @@ def list_history(folder: Path, relative: str) -> list[dict]:
 
 def get_history_version(folder: Path, relative: str, version_id: str) -> dict:
     """读取某个历史版本的完整内容，用于预览或恢复。"""
-    target = _chapter_relative(relative)
+    target = _version_relative(relative)
     if target is None:
-        raise ChapterHistoryError("只能查看章节文件的历史记录")
+        raise ChapterHistoryError("只能查看章节文件或核心设定文件的历史记录")
     if not _VERSION_RE.match(version_id or ""):
         raise ChapterHistoryError("历史版本不存在")
     path = _history_dir(folder, target) / f"{version_id}.md"

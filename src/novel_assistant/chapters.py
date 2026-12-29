@@ -11,7 +11,7 @@ from novel_assistant.chapter_history import (
     count_words,
     get_history_version,
     list_history,
-    snapshot_chapter,
+    snapshot_version,
 )
 from novel_assistant.conversations import load_status
 from novel_assistant.workspace import (
@@ -163,7 +163,7 @@ def save_chapter_content(folder: Path, relative: str, content: str, base_mtime: 
             raise ChapterConflictError("这一章刚刚被更新过，请刷新页面查看最新内容后再编辑")
     existing = path.read_text(encoding="utf-8", errors="replace")
     if existing != content:
-        snapshot_chapter(folder, safe.as_posix(), "manual")
+        snapshot_version(folder, safe.as_posix(), "manual")
         atomic_write_text(path, content)
         append_changelog(folder, "用户", f"手动编辑了 {safe.as_posix()}")
     info = list_chapters(folder)
@@ -234,7 +234,7 @@ def restore_chapter_history(
         raise WorkspaceError(exc.message) from None
     existing = path.read_text(encoding="utf-8", errors="replace")
     if existing != version["content"]:
-        snapshot_chapter(folder, safe.as_posix(), "restore")
+        snapshot_version(folder, safe.as_posix(), "restore")
         atomic_write_text(path, version["content"])
         append_changelog(
             folder,

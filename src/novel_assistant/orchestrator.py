@@ -13,6 +13,7 @@ from uuid import uuid4
 from sqlalchemy.orm import Session
 
 from novel_assistant import context_budget, memory
+from novel_assistant.chapters import chapter_number
 from novel_assistant.conversations import append_history, begin_turn, save_status
 from novel_assistant.graph_files import render_graph_file
 from novel_assistant.llm_client import LlmError, complete_for_user, ensure_llm_ready
@@ -135,6 +136,19 @@ def _tail_clip(text: str, limit: int) -> str:
     return head + note + text[-budget:]
 
 
+def _chapter_injection_key(name: str) -> tuple[bool, int, str]:
+    """章节注入顺序：有章号的按章号从新到旧，没有章号的排在最后。
+
+    不能直接按文件名倒序：那样「第9章」会排在「第10章」之后（字符串比较 9 > 1），
+    最新写的第 10 章及之后反而最先被裁掉。
+    """
+    stem = name.rsplit("/", 1)[-1]
+    if stem.endswith(".md"):
+        stem = stem[:-3]
+    number = chapter_number(stem)
+    return (number is None, -(number or 0), name)
+
+
 def _shared_context(
     folder: Path,
     reader: str,
@@ -168,7 +182,7 @@ def _shared_context(
     remaining = max(0, max_chars - used)
     chapters = sorted(
         (name for name in files if name.startswith(f"{CHAPTER_DIR}/") and name != catalog_name),
-        reverse=True,
+        key=_chapter_injection_key,
     )
     omitted: list[str] = []
     for name in chapters:
@@ -255,7 +269,10 @@ def run_sub_agent(
             {"role": "user", "content": prompt},
         ]
         if on_delta is None:
-            raw = complete_for_user(db, fernet, user_id, messages)
+            # 主智能体委派子智能体时不向页面推送增量，但仍然用流式请求：
+            # 一次性调用受 llm_client.TIMEOUT（90 秒）总时长限制，生成一整章正文很容易超时；
+            # 流式只在两段之间计时，长输出不会因为总时长被判超时。
+            raw = complete_for_user(db, fernet, user_id, messages, on_delta=lambda _piece: None)
         else:
             # 直接和子智能体对话时流式显示；模型输出是 JSON，增量提取 reply 字段的文本。
             extractor = JsonReplyStreamExtractor()

@@ -244,12 +244,22 @@ def test_history_unknown_version_and_auth(client):
     assert _restore(client, token_b, novel["id"], path, "bad-id").status_code == 404
 
 
-def test_non_chapter_writes_do_not_create_history(client, data_dir):
+def test_only_settings_files_and_chapters_keep_history(client, data_dir):
+    """P1 修复后：三份核心设定文件也保留历史，改动记录与登记表仍然不保留。"""
     token = _login(client)
     novel = _create_novel(client, token)
     _put_file(client, token, novel["id"], "大纲.md", "# 大纲\n\n第一版。\n")
     _put_file(client, token, novel["id"], "大纲.md", "# 大纲\n\n第二版。\n")
-    assert not list(data_dir.rglob(".历史"))
+    novel_dir = next(data_dir.rglob("登记表.json")).parent
+    history_root = novel_dir / ".历史"
+    assert history_root.is_dir()
+    version_dirs = [path.name for path in history_root.iterdir() if path.is_dir()]
+    assert len(version_dirs) == 1
+    assert version_dirs[0].startswith("大纲-")
+    # 改动记录也被写了多次，但不应产生版本目录。
+    assert not any(name.startswith("改动记录") for name in version_dirs)
+    # 这本小说还没有章节，章节历史目录不应被创建。
+    assert not (novel_dir / "章节" / ".历史").exists()
 
 
 def test_frontend_has_history_and_centered_confirm_dialogs():
@@ -267,4 +277,4 @@ def test_frontend_has_history_and_centered_confirm_dialogs():
     assert ".btn.danger" in styles
     assert ".modal-mask" in styles
     assert "place-items: center" in styles
-    assert "novel-assistant-v24" in worker
+    assert "novel-assistant-v25" in worker
