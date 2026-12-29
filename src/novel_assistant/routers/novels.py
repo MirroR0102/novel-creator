@@ -23,7 +23,7 @@ from novel_assistant.chapters import (
 )
 from novel_assistant.conversations import load_history, load_status
 from novel_assistant.deps import get_current_user, get_db
-from novel_assistant.export_files import build_docx, build_md, build_txt, decode_upload
+from novel_assistant.export_files import DocxParseError, build_docx, build_md, build_txt, decode_upload, parse_docx
 from novel_assistant.llm_client import LlmError
 from novel_assistant.models import Novel, User
 from novel_assistant.orchestrator import ChatBusyError, generate_agent_prompt, prepare_chat_turn, start_chat_turn_in_background
@@ -71,7 +71,7 @@ from novel_assistant.workspace import (
 router = APIRouter(prefix="/api/novels", tags=["novels"])
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
-ALLOWED_UPLOAD_SUFFIXES = {".txt", ".md", ".markdown"}
+ALLOWED_UPLOAD_SUFFIXES = {".txt", ".md", ".markdown", ".docx"}
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 
 
@@ -666,10 +666,16 @@ async def import_file(
     if suffix not in ALLOWED_UPLOAD_SUFFIXES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="只支持上传 txt、md 文本文件",
+            detail="只支持上传 txt、md、docx 文件",
         )
     raw = await _read_upload_limited(file, MAX_UPLOAD_BYTES)
-    content = decode_upload(raw)
+    if suffix == ".docx":
+        try:
+            content = parse_docx(raw)
+        except DocxParseError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=exc.message) from None
+    else:
+        content = decode_upload(raw)
     try:
         saved = write_shared_file(
             _folder(request, current_user, novel),

@@ -218,7 +218,8 @@ def test_frontend_shows_pending_chat_and_hides_gateway_html():
     assert "open-files" in script
     assert "filesOpen" in script
     assert "drawer-mask" in script
-    assert "export-md" in script
+    assert "EXPORT_FORMATS" in script
+    assert "openExportDialog" in script
     assert "models-source" in script
     css = (root / "src" / "novel_assistant" / "web" / "app.css").read_text(encoding="utf-8")
     assert "with-files" in css
@@ -227,7 +228,7 @@ def test_frontend_shows_pending_chat_and_hides_gateway_html():
     assert "flex-direction: row" not in css
     assert "md-body" in css
     worker = (root / "src" / "novel_assistant" / "web" / "sw.js").read_text(encoding="utf-8")
-    assert "novel-assistant-v25" in worker
+    assert "novel-assistant-v26" in worker
 
 def test_subagent_reply_appears_before_main_summary_finishes(client, fake_llm, monkeypatch, data_dir: Path):
     token = _setup_user(client, fake_llm)

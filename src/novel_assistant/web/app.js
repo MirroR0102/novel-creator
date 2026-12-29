@@ -109,7 +109,14 @@ function confirmDialog({ title = "请确认", message = "", confirmText = "确�
 }
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
-const ALLOWED_IMPORT_SUFFIXES = [".txt", ".md", ".markdown"];
+const ALLOWED_IMPORT_SUFFIXES = [".txt", ".md", ".markdown", ".docx"];
+const IMPORT_ACCEPT = ".txt,.md,.markdown,.docx,text/plain,text/markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+// 导出格式清单：以后加 epub 等格式，只要在这里追加一项，导出面板会自动多一个选项。
+const EXPORT_FORMATS = [
+  { id: "txt", label: "TXT（.txt）", ext: "txt" },
+  { id: "md", label: "Markdown（.md）", ext: "md" },
+  { id: "docx", label: "Word（.docx）", ext: "docx" },
+];
 // 这三份核心设定会被智能体整篇覆盖，后端为它们保留最近 10 个历史版本。
 const SNAPSHOT_FILES = ["大纲.md", "世界观.md", "人物设定.md"];
 
@@ -1945,20 +1952,11 @@ function renderChapterEditor(body, info, path) {
 }
 
 async function downloadChapter(chapter) {
-  const response = await fetch(`/api/novels/${state.novel.id}/export?format=txt&part=${encodeURIComponent(chapter.path)}`, { headers: authHeaders() });
-  if (!response.ok) {
-    setError("导出失败");
-    return;
+  try {
+    await runExport("txt", chapter.path, chapter.name);
+  } catch (err) {
+    setError(err.message);
   }
-  const blob = await response.blob();
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = `${state.novel.title} · ${chapter.name}.txt`;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 async function renderFiles(main) {
@@ -1968,14 +1966,16 @@ async function renderFiles(main) {
   if (!files.includes(state.filePath)) state.filePath = files[0] || "大纲.md";
   const body = main.querySelector("#chat-body");
   const actions = main.querySelector("#head-actions");
+  const canHistory = SNAPSHOT_FILES.includes(state.filePath);
   actions.innerHTML = `
-    <button class="btn secondary small" id="export-txt" type="button">导出 txt</button>
-    <button class="btn secondary small" id="export-md" type="button">导出 md</button>
-    <button class="btn secondary small" id="export-docx" type="button">导出 Word</button>
+    <label class="btn secondary small">上传文件<input id="import-file" type="file" accept="${IMPORT_ACCEPT}" hidden /></label>
+    ${canHistory ? '<button class="btn secondary small" id="file-history" type="button">历史</button>' : ""}
+    <button class="btn secondary small" id="export-open" type="button">导出</button>
   `;
-  actions.querySelector("#export-txt").addEventListener("click", () => downloadExport("txt"));
-  actions.querySelector("#export-md").addEventListener("click", () => downloadExport("md"));
-  actions.querySelector("#export-docx").addEventListener("click", () => downloadExport("docx"));
+  actions.querySelector("#import-file").addEventListener("change", importSharedFile);
+  actions.querySelector("#export-open").addEventListener("click", openExportDialog);
+  const historyBtn = actions.querySelector("#file-history");
+  if (historyBtn) historyBtn.addEventListener("click", () => openFileHistoryDialog(state.filePath));
 
   const rail = document.querySelector("#file-rail");
   if (rail) {
@@ -2002,52 +2002,142 @@ async function renderFiles(main) {
     <div class="panel-page">
       <article class="file-article md-body" id="file-article"></article>
       <div class="file-actions row">
-        <label class="btn secondary">上传导入<input id="import-file" type="file" accept=".txt,.md,.markdown,text/plain,text/markdown" hidden /></label>
-        ${SNAPSHOT_FILES.includes(state.filePath) ? '<button class="btn secondary" id="file-history" type="button">历史版本</button>' : ""}
-        <span class="muted">资料只读显示；支持上传 txt / md 文本文件，单个不超过 10MB。</span>
+        <span class="muted">共享资料只读展示；上传支持 txt / md / docx，单个不超过 10MB。</span>
       </div>
     </div>
   `;
-  const historyBtn = body.querySelector("#file-history");
-  if (historyBtn) historyBtn.addEventListener("click", () => openFileHistoryDialog(state.filePath));
   fillMarkdown(body.querySelector("#file-article"), shared.files[state.filePath] || "");
-  body.querySelector("#import-file").addEventListener("change", async (event) => {
-    const file = event.target.files[0];
-    if (!file) return;
-    event.target.value = "";
-    const match = file.name.match(/\.[^.]+$/);
-    const suffix = match ? match[0].toLowerCase() : "";
-    if (!ALLOWED_IMPORT_SUFFIXES.includes(suffix)) {
-      setError("只支持上传 txt、md 文本文件");
-      return;
-    }
-    if (file.size > MAX_UPLOAD_BYTES) {
-      setError("文件不能超过 10MB");
-      return;
-    }
-    const target = state.filePath === "改动记录.md" ? "大纲.md" : state.filePath;
-    const ok = await confirmDialog({
-      title: "覆盖导入",
-      message: `上传的文件会替换「${target}」当前的全部内容，原内容会先保存为该文件的历史版本。确定继续吗？`,
-      confirmText: "覆盖导入",
-      cancelText: "取消",
-      danger: true,
+}
+
+async function importSharedFile(event) {
+  const input = event.target;
+  const file = input.files[0];
+  if (!file) return;
+  input.value = "";
+  const match = file.name.match(/\.[^.]+$/);
+  const suffix = match ? match[0].toLowerCase() : "";
+  if (!ALLOWED_IMPORT_SUFFIXES.includes(suffix)) {
+    setError("只支持上传 txt、md、docx 文件");
+    return;
+  }
+  if (file.size > MAX_UPLOAD_BYTES) {
+    setError("文件不能超过 10MB");
+    return;
+  }
+  const target = state.filePath === "改动记录.md" ? "大纲.md" : state.filePath;
+  const ok = await confirmDialog({
+    title: "覆盖导入",
+    message: `上传的文件会替换「${target}」当前的全部内容，原内容会先保存为该文件的历史版本。确定继续吗？`,
+    confirmText: "覆盖导入",
+    cancelText: "取消",
+    danger: true,
+  });
+  if (!ok) return;
+  const form = new FormData();
+  form.append("target", target);
+  form.append("file", file);
+  try {
+    await api(`/api/novels/${state.novel.id}/import`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: form,
     });
-    if (!ok) return;
-    const form = new FormData();
-    form.append("target", target);
-    form.append("file", file);
+    await renderShell();
+  } catch (err) {
+    setError(err.message);
+  }
+}
+
+async function openExportDialog() {
+  closeExistingModal("#export-dialog");
+  let chapters = [];
+  try {
+    const info = await api(`/api/novels/${state.novel.id}/chapters`, { headers: authHeaders() });
+    chapters = info.chapters || [];
+  } catch (err) {
+    chapters = [];
+  }
+  let format = EXPORT_FORMATS[0].id;
+  const mask = $(
+    `<div class="modal-mask" id="export-dialog" role="dialog" aria-modal="true" aria-label="导出小说">
+      <div class="modal-card stack">
+        <h3>导出小说</h3>
+        <div class="stack">
+          <span class="field-label">格式</span>
+          <div class="row" id="export-formats">
+            ${EXPORT_FORMATS.map((item) => `<button class="btn secondary small" type="button" data-format="${item.id}">${escapeHtml(item.label)}</button>`).join("")}
+          </div>
+        </div>
+        <label>导出内容
+          <select id="export-scope">
+            <option value="">整本小说</option>
+            ${chapters.map((chapter) => `<option value="${escapeHtml(chapter.path)}" data-label="${escapeHtml(chapter.name)}">${escapeHtml(chapter.name)}</option>`).join("")}
+          </select>
+        </label>
+        <div class="error" data-error></div>
+        <div class="row modal-actions">
+          <button class="btn secondary" id="export-cancel" type="button">取消</button>
+          <button class="btn" id="export-start" type="button">开始导出</button>
+        </div>
+      </div>
+    </div>`
+  );
+  document.body.appendChild(mask);
+  const chips = [...mask.querySelectorAll("#export-formats button")];
+  const startBtn = mask.querySelector("#export-start");
+  const errorNode = mask.querySelector("[data-error]");
+  const selectFormat = (id) => {
+    format = id;
+    chips.forEach((chip) => chip.classList.toggle("secondary", chip.dataset.format !== id));
+  };
+  chips.forEach((chip) => chip.addEventListener("click", () => selectFormat(chip.dataset.format)));
+  selectFormat(format);
+  const onKey = (event) => {
+    if (event.key === "Escape") close();
+  };
+  const close = () => {
+    document.removeEventListener("keydown", onKey);
+    mask.remove();
+  };
+  mask._close = close;
+  document.addEventListener("keydown", onKey);
+  mask.addEventListener("click", (event) => {
+    if (event.target === mask) close();
+  });
+  mask.querySelector("#export-cancel").addEventListener("click", close);
+  startBtn.addEventListener("click", async () => {
+    const scope = mask.querySelector("#export-scope");
+    const part = scope.value;
+    const label = part ? scope.selectedOptions[0].dataset.label : "";
+    startBtn.disabled = true;
+    errorNode.textContent = "";
     try {
-      await api(`/api/novels/${state.novel.id}/import`, {
-        method: "POST",
-        headers: authHeaders(),
-        body: form,
-      });
-      await renderShell();
+      await runExport(format, part, label);
+      close();
     } catch (err) {
-      setError(err.message);
+      errorNode.textContent = err.message || "导出失败";
+      startBtn.disabled = false;
     }
   });
+}
+
+async function runExport(format, part, label) {
+  const item = EXPORT_FORMATS.find((entry) => entry.id === format) || EXPORT_FORMATS[0];
+  const params = new URLSearchParams({ format: item.id });
+  if (part) params.set("part", part);
+  const response = await fetch(`/api/novels/${state.novel.id}/export?${params.toString()}`, { headers: authHeaders() });
+  if (!response.ok) throw new Error("导出失败，请稍后重试");
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  const suffix = part ? ` · ${label || part.split("/").pop().replace(/\.md$/, "")}` : "";
+  link.href = url;
+  link.download = `${state.novel.title}${suffix}.${item.ext}`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  // 延迟释放，避免部分浏览器（尤其 Safari/iOS）下载还没开始就失效。
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 function openFileHistoryDialog(path) {
@@ -2391,25 +2481,6 @@ function settingsPayload(card, includeModel) {
     payload.context_tier = card.querySelector("#context-tier").value;
   }
   return payload;
-}
-
-async function downloadExport(format) {
-  const response = await fetch(`/api/novels/${state.novel.id}/export?format=${format}`, { headers: authHeaders() });
-  if (!response.ok) {
-    setError("导出失败");
-    return;
-  }
-  const blob = await response.blob();
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  const ext = format === "docx" ? "docx" : (format === "md" ? "md" : "txt");
-  link.download = `${state.novel.title}.${ext}`;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  // 延迟释放，避免部分浏览器（尤其 Safari/iOS）下载还没开始就失效。
-  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 function isFinalAssistant(item) {

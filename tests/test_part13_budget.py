@@ -179,7 +179,7 @@ def test_frontend_exposes_context_tier_and_payload():
     for value in ("auto", "32k", "64k", "128k", "256k"):
         assert f'value="{value}"' in script
     start = script.index("function settingsPayload")
-    end = script.index("async function downloadExport")
+    end = script.index("function isFinalAssistant")
     body = script[start:end]
     assert 'card.querySelector("#context-tier").value' in body
     assert "payload.context_tier" in body

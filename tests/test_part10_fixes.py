@@ -32,7 +32,7 @@ def _login(client, username: str = "alice", password: str = "password123") -> st
 def test_settings_payload_only_sends_base_url_for_custom_provider():
     script = (WEB / "app.js").read_text(encoding="utf-8")
     start = script.index("function settingsPayload")
-    end = script.index("async function downloadExport")
+    end = script.index("function isFinalAssistant")
     body = script[start:end]
     assert "provider.requires_base_url" in body
     assert "isCustomProvider" in script
