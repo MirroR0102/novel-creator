@@ -119,29 +119,42 @@ def build_pdf(folder: Path, title: str, part: str | None = None) -> bytes:
     pdf.set_auto_page_break(auto=True, margin=18)
     pdf.add_font(PDF_FONT_FAMILY, fname=str(font_path))
     pdf.add_page()
-    single_part = bool(part and part != "all")
+    render_pdf_text(pdf, text, title, bool(part and part != "all"))
+    return bytes(pdf.output())
+
+
+def render_pdf_text(pdf, text: str, title: str, single_part: bool, family: str = PDF_FONT_FAMILY) -> None:
+    """把导出文本排进已建好页面的 pdf。
+
+    每个 multi_cell 都必须显式带上 new_x=XPos.LMARGIN：fpdf2 默认写完停在右边界，
+    下一行 w=0 会算出 0 有效宽度，wrapmode="CHAR" 下 manual_break() 返回空行且不推进，
+    外层 while 永远拿到空行 → 死循环 + 内存线性增长（相邻两行正文即可触发）。
+    """
+    from fpdf.enums import XPos, YPos
+
     for index, line in enumerate(text.splitlines()):
         stripped = line.rstrip()
         if stripped == f"《{title}》":
-            pdf.set_font(PDF_FONT_FAMILY, size=20)
-            pdf.multi_cell(0, 12, title, align="C", wrapmode="CHAR")
+            pdf.set_font(family, size=20)
+            pdf.multi_cell(0, 12, title, align="C", wrapmode="CHAR", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
             pdf.ln(4)
         elif single_part and index == 0:
-            pdf.set_font(PDF_FONT_FAMILY, size=18)
-            pdf.multi_cell(0, 11, Path(stripped).stem, wrapmode="CHAR")
+            pdf.set_font(family, size=18)
+            pdf.multi_cell(0, 11, Path(stripped).stem, wrapmode="CHAR", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
             pdf.ln(3)
         elif stripped.startswith("## ") or stripped.startswith("# "):
             hashes = 3 if stripped.startswith("## ") else 2
             pdf.ln(3)
-            pdf.set_font(PDF_FONT_FAMILY, size=15)
-            pdf.multi_cell(0, 9, stripped[hashes:], wrapmode="CHAR")
+            pdf.set_font(family, size=15)
+            pdf.multi_cell(
+                0, 9, stripped[hashes:], wrapmode="CHAR", new_x=XPos.LMARGIN, new_y=YPos.NEXT
+            )
             pdf.ln(2)
         elif stripped == "":
             pdf.ln(3)
         else:
-            pdf.set_font(PDF_FONT_FAMILY, size=11)
-            pdf.multi_cell(0, 7, stripped, wrapmode="CHAR")
-    return bytes(pdf.output())
+            pdf.set_font(family, size=11)
+            pdf.multi_cell(0, 7, stripped, wrapmode="CHAR", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
 
 def decode_upload(raw: bytes) -> str:

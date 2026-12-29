@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import threading
 from zipfile import ZipFile
 
 import pytest
@@ -321,6 +322,88 @@ def test_export_pdf_embeds_chinese_font_and_paginates(client):
     assert b"NotoSansSC" in body
     pages = body.count(b"/Type /Page") - body.count(b"/Type /Pages")
     assert pages > 1, "整本导出应该自动分页，而不是挤在一页"
+
+
+def _pdf_folder(tmp_path: Path, body: str) -> Path:
+    """直接造一个小说目录：正文写进大纲.md，其余共享文件由 bootstrap 生成。"""
+    from novel_assistant.workspace import bootstrap_novel
+
+    folder = bootstrap_novel(tmp_path, "user-1", "novel-1", "雪夜")
+    (folder / "大纲.md").write_text(body, encoding="utf-8")
+    return folder
+
+
+def _run_with_deadline(func, *args, timeout: float = 20.0):
+    """导出死循环时既不返回也不抛异常，只能用 daemon 线程限时：
+    不用 ThreadPoolExecutor 的 with，退出时会跟着挂住。
+    """
+    outcome: dict = {}
+
+    def runner() -> None:
+        try:
+            outcome["value"] = func(*args)
+        except BaseException as exc:  # noqa: BLE001 - 异常带回主线程断言
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=runner, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    return thread, outcome
+
+
+def _pdf_pages(body: bytes) -> int:
+    return body.count(b"/Type /Page") - body.count(b"/Type /Pages")
+
+
+def _paragraph(prefix: str) -> str:
+    # 约 400 字，一定折行
+    return prefix + "灯火在长街上摇晃，风雪盖过了远处的脚步声。" * 20
+
+
+def test_export_pdf_adjacent_paragraphs_terminate(tmp_path: Path):
+    """12 段正文之间只有一个换行（没有空行复位光标），导出必须限时返回。"""
+    _pdf_font_or_skip()
+    from novel_assistant.export_files import build_pdf
+
+    body = "\n".join(_paragraph(f"第{index}段：") for index in range(12))
+    folder = _pdf_folder(tmp_path, body)
+    thread, outcome = _run_with_deadline(build_pdf, folder, "雪夜")
+    assert not thread.is_alive(), "12 段相邻正文的 PDF 导出在 20 秒内没有返回（死循环）"
+    assert "error" not in outcome, outcome.get("error")
+    pdf = outcome["value"]
+    assert pdf.startswith(b"%PDF")
+    assert _pdf_pages(pdf) >= 2
+
+
+def test_export_pdf_single_long_paragraph_wraps(tmp_path: Path):
+    """单段几万字的长文一直折行，也要在限时内排完并分页。"""
+    _pdf_font_or_skip()
+    from novel_assistant.export_files import build_pdf
+
+    folder = _pdf_folder(tmp_path, _paragraph("第1段：") + "风雪扑面而来。" * 400)
+    thread, outcome = _run_with_deadline(build_pdf, folder, "雪夜")
+    assert not thread.is_alive(), "单段长文折行的 PDF 导出在 20 秒内没有返回（死循环）"
+    assert "error" not in outcome, outcome.get("error")
+    pdf = outcome["value"]
+    assert pdf.startswith(b"%PDF")
+    assert _pdf_pages(pdf) >= 2
+
+
+def test_pdf_layout_terminates_without_chinese_font():
+    """没有中文字体时排版本身也要有覆盖：内置 Helvetica + 纯拉丁正文，只验证相邻行不死循环。"""
+    from fpdf import FPDF
+
+    from novel_assistant.export_files import render_pdf_text
+
+    pdf = FPDF(format="A4")
+    pdf.set_margins(18, 18, 18)
+    pdf.set_auto_page_break(auto=True, margin=18)
+    pdf.add_page()
+    body = "\n".join(f"Para {index} " + "the long street lamps sway in the snow " * 10 for index in range(12))
+    thread, outcome = _run_with_deadline(render_pdf_text, pdf, body, "Snowy Night", False, "Helvetica")
+    assert not thread.is_alive(), "相邻正文的 PDF 排版在 20 秒内没有返回（死循环）"
+    assert "error" not in outcome, outcome.get("error")
+    assert bytes(pdf.output()).startswith(b"%PDF")
 
 
 def test_export_pdf_supports_single_chapter(client):
