@@ -371,6 +371,10 @@ textarea { min-height: 160px; resize: vertical; line-height: 1.6; }
 .composer textarea:focus { box-shadow: none; }
 .composer-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .composer-hint { font-size: 12px; color: var(--muted); }
+.composer-actions { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+#stop-chat { height: 34px; padding: 0 14px; }
+#stop-chat[hidden] { display: none; }
+.chat-more { align-self: center; margin: 4px auto 10px; display: block; }
 #send-chat { flex: 0 0 auto; white-space: nowrap; writing-mode: horizontal-tb; min-width: 4.5em; height: 34px; padding: 0 18px; }
 .panel-page { max-width: 820px; margin: 0 auto; padding: 8px 0 24px; }
 .form-page { max-width: 600px; }

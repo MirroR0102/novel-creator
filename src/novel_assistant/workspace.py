@@ -27,8 +27,14 @@ SHARED_FILES = ("大纲.md", "世界观.md", "人物设定.md", "改动记录.md
 CHAPTER_DIR = "章节"
 GRAPH_DIR = "graphs"
 CHANGELOG_FILE = "改动记录.md"
+CHANGELOG_ARCHIVE_FILE = "改动记录.archive.md"
 REGISTRY_FILE = "登记表.json"
 DELETED_MARKER_TTL_SECONDS = 7 * 24 * 3600
+# 改动记录只增不减会拖慢每次对话的读写；超过阈值时把旧条目搬到归档文件，
+# 主文件只保留最近 KEEP 条，供智能体和页面继续查看。
+CHANGELOG_MAX_ENTRIES = 2000
+CHANGELOG_MAX_BYTES = 1024 * 1024
+CHANGELOG_KEEP_ENTRIES = 500
 
 logger = logging.getLogger(__name__)
 
@@ -239,6 +245,35 @@ def append_changelog(folder: Path, actor: str, summary: str) -> None:
         if not existing.endswith("\n"):
             existing += "\n"
         atomic_write_text(path, existing + f"- {_now()} | {actor} | {summary}\n")
+        archive_changelog_if_needed(folder)
+
+
+def archive_changelog_if_needed(folder: Path) -> bool:
+    """改动记录超过条数或体积阈值时，把较早的条目追加到归档文件。
+
+    主文件保留标题和最近 CHANGELOG_KEEP_ENTRIES 条；归档文件只追加、不删除。
+    返回是否发生了归档。
+    """
+    path = folder / CHANGELOG_FILE
+    if not path.exists():
+        return False
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines(keepends=True)
+    entries = [line for line in lines if line.startswith("- ")]
+    if len(entries) <= CHANGELOG_MAX_ENTRIES and len(text.encode("utf-8")) <= CHANGELOG_MAX_BYTES:
+        return False
+    archived = entries[:-CHANGELOG_KEEP_ENTRIES]
+    kept = entries[-CHANGELOG_KEEP_ENTRIES:]
+    if not archived:
+        return False
+    archive = folder / CHANGELOG_ARCHIVE_FILE
+    header = "" if archive.exists() else f"# 改动记录（归档）\n\n"
+    previous = archive.read_text(encoding="utf-8") if archive.exists() else ""
+    if previous and not previous.endswith("\n"):
+        previous += "\n"
+    atomic_write_text(archive, header + previous + "".join(archived))
+    atomic_write_text(path, "# 改动记录\n\n" + "".join(kept))
+    return True
 
 
 def snapshot_before_overwrite(folder: Path, relative: Path, previous: str, source: str) -> str:

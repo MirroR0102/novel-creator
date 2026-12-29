@@ -12,6 +12,9 @@ from novel_assistant.workspace import ensure_novel_alive
 
 CHAT_DIR = "对话"
 STALE_RUNNING_SECONDS = 20 * 60
+# 对话记录只增不减；读取接口默认只返回最近 200 条，更早的按 before 分页取。
+DEFAULT_HISTORY_PAGE = 200
+MAX_HISTORY_PAGE = 500
 
 _locks: dict[str, threading.RLock] = {}
 _locks_guard = threading.Lock()
@@ -98,6 +101,27 @@ def _write_messages(folder: Path, agent_id: str, messages: list[dict[str, str]])
 def load_history(folder: Path, agent_id: str) -> list[dict[str, str]]:
     with agent_lock(folder, agent_id):
         return _read_messages(folder, agent_id)
+
+
+def load_history_page(
+    folder: Path,
+    agent_id: str,
+    *,
+    limit: int = DEFAULT_HISTORY_PAGE,
+    before: int | None = None,
+) -> tuple[list[dict[str, str]], int, int]:
+    """只读一段对话记录，返回 (messages, total, start)。
+
+    不传 before 时取最近 limit 条；传 before 时取「第 before 条之前」的一页，
+    供页面向上翻历史。对话全文始终留在文件里，不删除。
+    """
+    with agent_lock(folder, agent_id):
+        messages = _read_messages(folder, agent_id)
+    total = len(messages)
+    size = max(1, min(int(limit), MAX_HISTORY_PAGE))
+    end = total if before is None else max(0, min(int(before), total))
+    start = max(0, end - size)
+    return messages[start:end], total, start
 
 
 def append_history(

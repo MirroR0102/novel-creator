@@ -34,8 +34,16 @@ def _login_key(request: Request, username: str) -> str:
     return f"{_client_ip(request)}|{username}"
 
 
+@router.get("/config")
+def public_config(request: Request) -> dict:
+    """登录页要用的公开配置：是否还开放注册。"""
+    return {"allow_registration": request.app.state.settings.allow_registration}
+
+
 @router.post("/register", response_model=UserPublic, status_code=status.HTTP_201_CREATED)
 def register(payload: RegisterRequest, request: Request, db: Session = Depends(get_db)) -> User:
+    if not request.app.state.settings.allow_registration:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="本站已关闭注册")
     username = payload.username.strip()
     if len(username) < 2 or len(username) > 32:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="用户名长度需在 2 到 32 个字符之间")

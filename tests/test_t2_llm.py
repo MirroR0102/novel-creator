@@ -223,7 +223,8 @@ def test_users_cannot_see_or_use_each_others_keys(client, fake_llm):
     assert bob_test.status_code == 400
 
 
-def test_settings_do_not_reuse_saved_key_when_key_omitted(client, fake_llm):
+def test_settings_reuse_saved_key_when_key_omitted(client, fake_llm):
+    """保存设置时可以留空 API Key：沿用已保存的 Key，但仍要先做连通测试。"""
     token = _login(client, "alice")
     first = client.put(
         "/api/llm/settings",
@@ -245,10 +246,9 @@ def test_settings_do_not_reuse_saved_key_when_key_omitted(client, fake_llm):
             "model": "fake-chat-mini",
         },
     )
-    assert omitted.status_code == 400
-    detail = omitted.json()["detail"]
-    message = detail["message"] if isinstance(detail, dict) else str(detail)
-    assert "Key" in message
+    assert omitted.status_code == 200
+    assert omitted.json()["model"] == "fake-chat-mini"
+    assert omitted.json()["api_key_masked"] == f"****{STATE.valid_key[-4:]}"
 
 
 def test_list_models_can_use_saved_key(client, fake_llm):

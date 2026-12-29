@@ -9,6 +9,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from novel_assistant import chapters as chapters_module
@@ -23,7 +24,13 @@ from novel_assistant.chapters import (
     save_chapter_content,
     save_chapter_settings,
 )
-from novel_assistant.conversations import load_history, load_status
+from novel_assistant.conversations import (
+    DEFAULT_HISTORY_PAGE,
+    MAX_HISTORY_PAGE,
+    load_history_page,
+    load_status,
+    save_status,
+)
 from novel_assistant.deps import get_current_user, get_db
 from novel_assistant.export_files import (
     DocxParseError,
@@ -36,8 +43,14 @@ from novel_assistant.export_files import (
     parse_docx,
 )
 from novel_assistant.llm_client import LlmError
-from novel_assistant.models import Novel, User
-from novel_assistant.orchestrator import ChatBusyError, generate_agent_prompt, prepare_chat_turn, start_chat_turn_in_background
+from novel_assistant.models import Novel, User, utcnow
+from novel_assistant.orchestrator import (
+    ChatBusyError,
+    generate_agent_prompt,
+    prepare_chat_turn,
+    request_turn_stop,
+    start_chat_turn_in_background,
+)
 from novel_assistant.stream_bus import stream_key
 from novel_assistant.schemas import (
     ChapterContentUpdate,
@@ -52,6 +65,7 @@ from novel_assistant.schemas import (
     ChatHistoryPublic,
     ChatRequest,
     ChatResponse,
+    ChatStopRequest,
     CustomAgentCreate,
     GeneratePromptRequest,
     GeneratePromptResponse,
@@ -129,9 +143,13 @@ def _import_limits(target: str) -> tuple[int, str | None]:
     return chapters_module.MAX_CHAPTER_BYTES, f"该章节文件超过 {label}，请拆分后导入"
 
 
-def _owned_novel(novel_id: str, current_user: User, db: Session) -> Novel:
+def _owned_novel(novel_id: str, current_user: User, db: Session, *, allow_pending_delete: bool = False) -> Novel:
     novel = db.get(Novel, novel_id)
     if novel is None or novel.owner_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="小说不存在")
+    # 已标记待清理的小说对普通接口不可见，避免「列表里有、打开没文件」；
+    # 只有删除接口自己还能再取到它，用于重试。
+    if novel.deletion_requested_at is not None and not allow_pending_delete:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="小说不存在")
     return novel
 
@@ -200,7 +218,13 @@ def list_novels(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[Novel]:
-    return list(db.scalars(select(Novel).where(Novel.owner_id == current_user.id).order_by(Novel.created_at)))
+    return list(
+        db.scalars(
+            select(Novel)
+            .where(Novel.owner_id == current_user.id, Novel.deletion_requested_at.is_(None))
+            .order_by(Novel.created_at)
+        )
+    )
 
 
 @router.post("", response_model=NovelPublic, status_code=status.HTTP_201_CREATED)
@@ -228,15 +252,56 @@ def delete_novel(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    novel = _owned_novel(novel_id, current_user, db)
+    """删除小说：先在库里标记待清理，文件删成功后才删记录。
+
+    文件删不掉时保留标记，页面报错但不再显示这本小说，服务器启动时会自动重试清理；
+    这样不会出现「列表里还有、打开却没有文件」。
+    """
+    novel = _owned_novel(novel_id, current_user, db, allow_pending_delete=True)
     folder = resolve_novel_path(request.app.state.settings.resolved_data_dir(), current_user.id, novel.id)
+    if novel.deletion_requested_at is None:
+        novel.deletion_requested_at = utcnow()
+        db.commit()
     try:
         delete_novel_workspace(folder)
     except OSError as exc:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="删除小说文件失败") from exc
-    db.delete(novel)
-    db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="删除小说文件失败，已标记为待清理，服务器会自动重试",
+        ) from exc
+    try:
+        db.delete(novel)
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="删除小说记录失败，已标记为待清理，服务器会自动重试",
+        ) from exc
     return {"ok": True, "id": novel_id}
+
+
+def purge_pending_deletions(data_dir: Path, session_factory) -> int:
+    """启动时重试上次没删干净的小说：文件删成功后再删记录，失败就留着下次再试。"""
+    db = session_factory()
+    removed = 0
+    try:
+        novels = list(db.scalars(select(Novel).where(Novel.deletion_requested_at.is_not(None))))
+        for novel in novels:
+            folder = resolve_novel_path(data_dir, novel.owner_id, novel.id)
+            try:
+                delete_novel_workspace(folder)
+            except OSError:
+                continue
+            db.delete(novel)
+            try:
+                db.commit()
+                removed += 1
+            except SQLAlchemyError:
+                db.rollback()
+    finally:
+        db.close()
+    return removed
 
 
 @router.get("/{novel_id}", response_model=NovelPublic)
@@ -524,17 +589,62 @@ async def chat_stream(
     )
 
 
+@router.post("/{novel_id}/chat/{agent_id}/stop")
+def stop_chat(
+    novel_id: str,
+    agent_id: str,
+    payload: ChatStopRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """按 turn_id 停止当前这一轮生成；已写出的内容保留，状态记为已取消。"""
+    novel = _owned_novel(novel_id, current_user, db)
+    folder = _folder(request, current_user, novel)
+    current = load_status(folder, agent_id)
+    if current["status"] != "running":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="当前没有正在生成的轮次")
+    if current["turn_id"] and current["turn_id"] != payload.turn_id:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="要停止的轮次已经结束")
+    # 子智能体被主智能体调用时，它自己的 turn_id 形如 delegated-<主轮次>-<随机后缀>；
+    # 这时要停的是主智能体那一轮，子智能体会跟着一起结束。
+    target_turn = payload.turn_id
+    if target_turn.startswith("delegated-"):
+        parent_turn = target_turn[len("delegated-") :].rsplit("-", 1)[0]
+        if parent_turn:
+            target_turn = parent_turn
+    request_turn_stop(target_turn)
+    save_status(
+        folder,
+        agent_id,
+        status="running",
+        progress="正在停止…",
+        turn_id=current["turn_id"] or payload.turn_id,
+    )
+    request.app.state.stream_broker.publish(
+        stream_key(folder, agent_id),
+        {"type": "progress", "text": "正在停止…"},
+    )
+    return {"ok": True, "turn_id": payload.turn_id, "status": "stopping"}
+
+
 @router.get("/{novel_id}/chat/{agent_id}", response_model=ChatHistoryPublic)
 def chat_history(
     novel_id: str,
     agent_id: str,
     request: Request,
+    limit: int = Query(default=DEFAULT_HISTORY_PAGE, ge=1, le=MAX_HISTORY_PAGE),
+    before: int | None = Query(default=None, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> ChatHistoryPublic:
+    """读取对话记录的一段：默认最近 limit 条，传 before 时再往前翻一页。
+
+    全文一直在文件里，不删除；分页只为避免长对话每次都整包传输。
+    """
     novel = _owned_novel(novel_id, current_user, db)
     folder = _folder(request, current_user, novel)
-    messages = load_history(folder, agent_id)
+    messages, total, start = load_history_page(folder, agent_id, limit=limit, before=before)
     current = load_status(folder, agent_id)
     return ChatHistoryPublic(
         agent_id=agent_id,
@@ -543,6 +653,8 @@ def chat_history(
         progress=current["progress"],
         turn_id=current["turn_id"],
         error=current["error"],
+        total=total,
+        start=start,
     )
 
 

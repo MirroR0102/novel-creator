@@ -42,6 +42,11 @@ def ensure_schema(engine) -> None:
             conn.exec_driver_sql(
                 "ALTER TABLE llm_settings ADD COLUMN context_tier VARCHAR(16) NOT NULL DEFAULT 'auto'"
             )
+        novel_columns = {
+            row[1] for row in conn.exec_driver_sql("PRAGMA table_info(novels)").fetchall()
+        }
+        if novel_columns and "deletion_requested_at" not in novel_columns:
+            conn.exec_driver_sql("ALTER TABLE novels ADD COLUMN deletion_requested_at DATETIME")
 
 
 def make_session_factory(engine) -> sessionmaker[Session]:

@@ -16,7 +16,7 @@ from novel_assistant import context_budget, memory
 from novel_assistant.chapters import chapter_number
 from novel_assistant.conversations import append_history, begin_turn, save_status
 from novel_assistant.graph_files import render_graph_file
-from novel_assistant.llm_client import LlmError, complete_for_user, ensure_llm_ready
+from novel_assistant.llm_client import LlmError, TurnCancelled, complete_for_user, ensure_llm_ready
 from novel_assistant.stream_parse import JsonReplyStreamExtractor
 from novel_assistant.workspace import (
     CHANGELOG_FILE,
@@ -43,6 +43,33 @@ SHARED_DOC_MAX_CHARS = 6000
 SHARED_CHANGELOG_CHARS = 2500
 SHARED_REGISTRY_MAX_CHARS = 4000
 SHARED_CATALOG_MAX_CHARS = 3000
+# 用户点「停止」后写入对话的说明；这一轮算已取消，不是失败。
+CANCELLED_NOTE = "（已停止生成，本轮被中止。）"
+
+_cancel_events: dict[str, threading.Event] = {}
+_cancel_guard = threading.Lock()
+
+
+def register_turn(turn_id: str) -> None:
+    """为一轮生成登记取消开关；已经存在时保留（避免晚到的停止请求被覆盖）。"""
+    with _cancel_guard:
+        _cancel_events.setdefault(turn_id, threading.Event())
+
+
+def request_turn_stop(turn_id: str) -> None:
+    with _cancel_guard:
+        _cancel_events.setdefault(turn_id, threading.Event()).set()
+
+
+def turn_stop_requested(turn_id: str) -> bool:
+    with _cancel_guard:
+        event = _cancel_events.get(turn_id)
+        return bool(event and event.is_set())
+
+
+def release_turn(turn_id: str) -> None:
+    with _cancel_guard:
+        _cancel_events.pop(turn_id, None)
 
 
 class ChatBusyError(Exception):
@@ -248,6 +275,7 @@ def run_sub_agent(
     on_progress=None,
     on_delta=None,
     turn_id: str | None = None,
+    should_stop=None,
 ) -> dict[str, Any]:
     if on_progress is not None:
         on_progress(f"正在调用「{agent['name']}」")
@@ -272,7 +300,14 @@ def run_sub_agent(
             # 主智能体委派子智能体时不向页面推送增量，但仍然用流式请求：
             # 一次性调用受 llm_client.TIMEOUT（90 秒）总时长限制，生成一整章正文很容易超时；
             # 流式只在两段之间计时，长输出不会因为总时长被判超时。
-            raw = complete_for_user(db, fernet, user_id, messages, on_delta=lambda _piece: None)
+            raw = complete_for_user(
+                db,
+                fernet,
+                user_id,
+                messages,
+                on_delta=lambda _piece: None,
+                should_stop=should_stop,
+            )
         else:
             # 直接和子智能体对话时流式显示；模型输出是 JSON，增量提取 reply 字段的文本。
             extractor = JsonReplyStreamExtractor()
@@ -282,7 +317,7 @@ def run_sub_agent(
                 if visible:
                     on_delta(visible)
 
-            raw = complete_for_user(db, fernet, user_id, messages, on_delta=emit)
+            raw = complete_for_user(db, fernet, user_id, messages, on_delta=emit, should_stop=should_stop)
         parsed = parse_json_object(raw) or {"reply": raw, "writes": []}
         reply = str(parsed.get("reply") or raw)
         writes = parsed.get("writes") if isinstance(parsed.get("writes"), list) else []
@@ -313,6 +348,7 @@ def _plan_agents(
     user_id: str,
     context: str,
     history: str = "",
+    should_stop=None,
 ) -> list[str]:
     catalog = [
         {"id": item["id"], "name": item["name"], "role": item["role"]}
@@ -338,6 +374,7 @@ def _plan_agents(
                 ),
             },
         ],
+        should_stop=should_stop,
     )
     parsed = parse_json_object(raw) or {}
     planned = parsed.get("agents") if isinstance(parsed.get("agents"), list) else []
@@ -356,6 +393,7 @@ def run_main_agent(
     on_delta=None,
     on_subagent=None,
     turn_id: str | None = None,
+    should_stop=None,
 ) -> dict[str, Any]:
     registry = load_registry(folder)
     main = registry["main"]
@@ -368,12 +406,16 @@ def run_main_agent(
     def handler(state: dict[str, Any]) -> dict[str, Any]:
         if on_progress is not None:
             on_progress("正在安排要调用的子智能体")
-        plan = _plan_agents(registry, message, db, fernet, user_id, context, history)
+        plan = _plan_agents(
+            registry, message, db, fernet, user_id, context, history, should_stop=should_stop
+        )
         for agent_id in plan:
+            if should_stop is not None and should_stop():
+                raise TurnCancelled()
             agent = _find_agent(registry, agent_id)
             if agent is None:
                 continue
-            sub_turn = _begin_delegated_turn(folder, agent, message, turn_id)
+            sub_turn = _begin_delegated_turn(folder, agent, message, turn_id, should_stop)
             try:
                 result = run_sub_agent(
                     folder=folder,
@@ -384,9 +426,16 @@ def run_main_agent(
                     user_id=user_id,
                     on_progress=on_progress,
                     turn_id=sub_turn,
+                    should_stop=should_stop,
                 )
             except Exception as exc:
-                _finish_delegated_turn(folder, agent_id, sub_turn, error=exc)
+                _finish_delegated_turn(
+                    folder,
+                    agent_id,
+                    sub_turn,
+                    error=exc,
+                    cancelled=isinstance(exc, TurnCancelled),
+                )
                 raise
             _finish_delegated_turn(folder, agent_id, sub_turn, reply=str(result.get("reply") or ""))
             _refresh_memory(
@@ -430,6 +479,7 @@ def run_main_agent(
                 },
             ],
             on_delta=on_delta,
+            should_stop=should_stop,
         )
         state["reply"] = reply
         state["invoked_agents"] = invoked
@@ -449,7 +499,13 @@ def run_main_agent(
     }
 
 
-def _begin_delegated_turn(folder: Path, agent: dict[str, Any], message: str, main_turn_id: str | None) -> str:
+def _begin_delegated_turn(
+    folder: Path,
+    agent: dict[str, Any],
+    message: str,
+    main_turn_id: str | None,
+    should_stop=None,
+) -> str:
     """主智能体调用子智能体前，在该子智能体自己的对话里记下转交的用户原话，并标记为运行中。"""
     sub_turn = f"delegated-{main_turn_id or uuid4().hex}-{uuid4().hex[:8]}"
     deadline = time.monotonic() + DELEGATED_WAIT_SECONDS
@@ -464,6 +520,8 @@ def _begin_delegated_turn(folder: Path, agent: dict[str, Any], message: str, mai
     ):
         # 用户正在直接和这个子智能体对话时，等那一轮结束再写入，避免两轮交错；
         # 但等待要有上限，否则页面会一直停在「正在调用…」。
+        if should_stop is not None and should_stop():
+            raise TurnCancelled()
         ensure_novel_alive(folder)
         if time.monotonic() >= deadline:
             raise LlmError(
@@ -481,9 +539,13 @@ def _finish_delegated_turn(
     *,
     reply: str | None = None,
     error: Exception | None = None,
+    cancelled: bool = False,
 ) -> None:
     try:
-        if error is None:
+        if cancelled:
+            append_history(folder, agent_id, "assistant", CANCELLED_NOTE, turn_id=sub_turn, kind="cancelled")
+            save_status(folder, agent_id, status="cancelled", progress="", turn_id=sub_turn)
+        elif error is None:
             append_history(folder, agent_id, "assistant", reply or "", turn_id=sub_turn, kind="final")
             save_status(folder, agent_id, status="done", progress="", turn_id=sub_turn)
         else:
@@ -512,7 +574,9 @@ def prepare_chat_turn(
         raise LlmError("invalid_agent", "找不到这个智能体")
     ensure_llm_ready(db, fernet, user_id)
     turn_id = uuid4().hex
+    register_turn(turn_id)
     if not begin_turn(folder, agent_id, turn_id, user_message=message, progress="正在生成…"):
+        release_turn(turn_id)
         raise ChatBusyError()
     return turn_id
 
@@ -543,6 +607,10 @@ def execute_chat_turn(
 
     progress_state = {"text": "正在生成…"}
     last_touch = {"at": time.monotonic()}
+    partial = {"text": ""}
+
+    def should_stop() -> bool:
+        return turn_stop_requested(turn_id)
 
     def on_progress(text: str) -> None:
         progress_state["text"] = text
@@ -553,6 +621,7 @@ def execute_chat_turn(
     def on_delta(text: str) -> None:
         if not text:
             return
+        partial["text"] += text
         emit({"type": "delta", "text": text})
         now = time.monotonic()
         if now - last_touch["at"] >= STATUS_TOUCH_INTERVAL_SECONDS:
@@ -588,6 +657,7 @@ def execute_chat_turn(
                 on_delta=on_delta,
                 on_subagent=on_subagent,
                 turn_id=turn_id,
+                should_stop=should_stop,
             )
         else:
             result = run_sub_agent(
@@ -600,7 +670,18 @@ def execute_chat_turn(
                 on_progress=on_progress,
                 on_delta=on_delta,
                 turn_id=turn_id,
+                should_stop=should_stop,
             )
+    except TurnCancelled:
+        # 已写出的中间回复和已落盘的文件都保留，只补一条说明并标记为已取消。
+        note = (partial["text"].rstrip() + "\n\n" + CANCELLED_NOTE) if partial["text"].strip() else CANCELLED_NOTE
+        try:
+            append_history(folder, agent_id, "assistant", note, turn_id=turn_id, kind="cancelled")
+            save_status(folder, agent_id, status="cancelled", progress="", turn_id=turn_id)
+        except (WorkspaceError, OSError):
+            pass
+        emit({"type": "cancelled", "turn_id": turn_id, "agent_id": agent_id})
+        return {"agent_id": agent_id, "reply": note, "invoked_agents": [], "cancelled": True, "turn_id": turn_id}
     except Exception as exc:
         error_text = exc.message if isinstance(exc, LlmError) else "生成失败，请稍后重试"
         try:
@@ -665,12 +746,13 @@ def run_chat_turn_in_background(
             pass
         # 极早的失败（例如读取登记表失败）不会进入 execute_chat_turn 的推送分支，
         # 这里兜底发一条 error，保证事件通道一定关闭、已订阅的 SSE 不会一直挂起。
-        if seen["type"] not in {"done", "error"}:
+        if seen["type"] not in {"done", "error", "cancelled"}:
             try:
                 forward({"type": "error", "turn_id": turn_id, "message": error_text})
             except Exception:  # noqa: BLE001
                 pass
     finally:
+        release_turn(turn_id)
         db.close()
 
 

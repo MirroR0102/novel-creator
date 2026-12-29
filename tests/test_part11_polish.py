@@ -116,7 +116,7 @@ def test_password_over_bcrypt_limit_is_rejected_not_500(client):
     response = client.post("/api/auth/register", json={"username": "alice", "password": long_cn})
     assert response.status_code == 422
 
-    ok = client.post("/api/auth/register", json={"username": "alice", "password": "中文密码123"})
+    ok = client.post("/api/auth/register", json={"username": "alice", "password": "中文密码12345678"})
     assert ok.status_code == 201
 
 

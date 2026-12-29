@@ -35,6 +35,11 @@ class Novel(Base):
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    # 删除流程：先在库里标记「待清理」，文件删成功后才会删掉这条记录；
+    # 中间失败时保留标记，启动时自动重试，避免出现「列表里有、打开没文件」。
+    deletion_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=None
+    )
 
     owner: Mapped[User] = relationship(back_populates="novels")
 

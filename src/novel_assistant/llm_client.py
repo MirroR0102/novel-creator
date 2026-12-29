@@ -39,6 +39,10 @@ class LlmError(Exception):
         self.message = message
 
 
+class TurnCancelled(Exception):
+    """用户主动停止这一轮生成：不是错误，调用方按「已取消」收尾。"""
+
+
 def _headers(api_key: str) -> dict[str, str]:
     return {
         "Authorization": f"Bearer {api_key}",
@@ -364,9 +368,14 @@ def complete_for_user(
     messages: list[dict[str, str]],
     *,
     on_delta=None,
+    should_stop=None,
     **kwargs: Any,
 ) -> str:
-    """调用用户保存的模型。传入 on_delta 时改为流式调用，每收到一段增量就回调一次。"""
+    """调用用户保存的模型。传入 on_delta 时改为流式调用，每收到一段增量就回调一次。
+
+    should_stop 是可选的「是否已被用户停止」判断：流式调用时每收到一段就检查一次，
+    命中后抛出 TurnCancelled，让本轮尽快收尾；非流式调用只能在请求前后检查。
+    """
     saved = ensure_llm_ready(db, fernet, user_id)
     encrypted = saved.api_key_encrypted
     base_url = saved.base_url
@@ -376,10 +385,17 @@ def complete_for_user(
     if db is not None and db.in_transaction():
         db.rollback()
     api_key = decrypt_text(fernet, encrypted)
+    if should_stop is not None and should_stop():
+        raise TurnCancelled()
     if on_delta is None:
-        return chat_complete(base_url, api_key, model, messages, **kwargs)
+        result = chat_complete(base_url, api_key, model, messages, **kwargs)
+        if should_stop is not None and should_stop():
+            raise TurnCancelled()
+        return result
     parts: list[str] = []
     for piece in chat_complete_stream(base_url, api_key, model, messages, **kwargs):
+        if should_stop is not None and should_stop():
+            raise TurnCancelled()
         if piece:
             parts.append(piece)
             on_delta(piece)

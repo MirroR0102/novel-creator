@@ -21,7 +21,7 @@ def _check_password_bytes(value: str, label: str = "密码") -> str:
 
 class RegisterRequest(BaseModel):
     username: str = Field(min_length=2, max_length=32)
-    password: str = Field(min_length=6, max_length=72)
+    password: str = Field(min_length=8, max_length=72)
 
     @field_validator("username")
     @classmethod
@@ -49,7 +49,7 @@ class LoginRequest(BaseModel):
 
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(min_length=1, max_length=72)
-    new_password: str = Field(min_length=6, max_length=72)
+    new_password: str = Field(min_length=8, max_length=72)
 
     @field_validator("new_password")
     @classmethod
@@ -203,6 +203,18 @@ class ChatHistoryPublic(BaseModel):
     progress: str = ""
     turn_id: str = ""
     error: str = ""
+    # 分页：total 是这条对话的消息总数，start 是本次返回的第一条在全文中的下标。
+    total: int = 0
+    start: int = 0
+
+
+class ChatStopRequest(BaseModel):
+    turn_id: str = Field(min_length=1, max_length=80)
+
+    @field_validator("turn_id")
+    @classmethod
+    def _validate_turn_id(cls, value: str) -> str:
+        return _require_text(value, "轮次编号")
 
 
 class GeneratePromptRequest(BaseModel):

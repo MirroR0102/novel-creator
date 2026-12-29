@@ -117,6 +117,7 @@ def save_settings(
 ) -> LlmSettingsPublic:
     saved = db.get(LlmSettings, current_user.id)
     try:
+        # Key 留空且之前保存过时沿用已存的 Key，但仍然先做连通测试再写入。
         provider, api_key, base_url, model = resolve_runtime_config(
             provider=payload.provider,
             api_key=payload.api_key,
@@ -124,6 +125,7 @@ def save_settings(
             model=payload.model,
             saved=saved,
             fernet=request.app.state.fernet,
+            allow_saved_key=True,
         )
         test_chat(base_url, api_key, model)
     except LlmError as exc:

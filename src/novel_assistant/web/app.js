@@ -21,6 +21,8 @@ const state = {
   filesOpen: false,
   error: "",
   pendingChats: {},
+  chatPages: {},
+  allowRegistration: true,
   pollTimer: null,
   viewWatchTimer: null,
   viewWatchSignature: "",
@@ -264,7 +266,18 @@ async function boot() {
     }
     return;
   }
+  await loadPublicConfig();
   renderAuth();
+}
+
+async function loadPublicConfig() {
+  // 注册开关由后端控制：关掉后登录页不再显示注册入口。
+  try {
+    const config = await api("/api/auth/config");
+    state.allowRegistration = config.allow_registration !== false;
+  } catch {
+    state.allowRegistration = true;
+  }
 }
 
 function renderLoadError(message) {
@@ -286,7 +299,7 @@ function renderLoadError(message) {
 function renderAuth(mode = "login") {
   const app = document.getElementById("app");
   app.innerHTML = "";
-  const registering = mode === "register";
+  const registering = mode === "register" && state.allowRegistration;
   app.appendChild($(`
     <div class="auth-wrap">
       <div class="card stack">
@@ -294,10 +307,11 @@ function renderAuth(mode = "login") {
         <p class="muted auth-sub">写下你的故事。</p>
         <div class="auth-switch" role="tablist" aria-label="登录或注册">
           <button class="auth-tab ${registering ? "" : "active"}" data-mode="login" type="button" role="tab" aria-selected="${registering ? "false" : "true"}">登录</button>
-          <button class="auth-tab ${registering ? "active" : ""}" data-mode="register" type="button" role="tab" aria-selected="${registering ? "true" : "false"}">注册</button>
+          ${state.allowRegistration ? `<button class="auth-tab ${registering ? "active" : ""}" data-mode="register" type="button" role="tab" aria-selected="${registering ? "true" : "false"}">注册</button>` : ""}
         </div>
+        ${state.allowRegistration ? "" : '<p class="muted auth-sub">本站暂未开放注册，请使用已有账号登录。</p>'}
         <label>用户名<input id="username" autocomplete="username" placeholder="请输入用户名" /></label>
-        <label>密码<input id="password" type="password" autocomplete="${registering ? "new-password" : "current-password"}" placeholder="${registering ? "至少 6 位" : "请输入密码"}" /></label>
+        <label>密码<input id="password" type="password" autocomplete="${registering ? "new-password" : "current-password"}" placeholder="${registering ? "至少 8 位" : "请输入密码"}" /></label>
         ${registering ? '<label>确认密码<input id="password-confirm" type="password" autocomplete="new-password" placeholder="请再次输入密码" /></label>' : ""}
         <button class="btn auth-submit" id="submit" type="button">${registering ? "注册并登录" : "登录"}</button>
         <div class="error" data-error></div>
@@ -315,8 +329,8 @@ function renderAuth(mode = "login") {
           setError("请填写用户名、密码和确认密码");
           return;
         }
-        if (password.length < 6) {
-          setError("密码至少 6 位");
+        if (password.length < 8) {
+          setError("密码至少 8 位");
           return;
         }
         if (new TextEncoder().encode(password).length > 72) {
@@ -386,6 +400,7 @@ function resetAppState() {
   state.filesOpen = false;
   state.error = "";
   state.pendingChats = {};
+  state.chatPages = {};
   state.viewWatchSignature = "";
 }
 
@@ -630,7 +645,7 @@ function openPasswordDialog() {
       <div class="modal-card stack">
         <h3>修改密码</h3>
         <label>当前密码<input id="pw-current" type="password" autocomplete="current-password" /></label>
-        <label>新密码<input id="pw-new" type="password" autocomplete="new-password" placeholder="至少 6 位" /></label>
+        <label>新密码<input id="pw-new" type="password" autocomplete="new-password" placeholder="至少 8 位" /></label>
         <label>确认新密码<input id="pw-confirm" type="password" autocomplete="new-password" /></label>
         <div class="error" data-pw-error></div>
         <div class="row modal-actions">
@@ -668,8 +683,8 @@ function openPasswordDialog() {
       showError("请填写当前密码和新密码");
       return;
     }
-    if (newPassword.length < 6) {
-      showError("新密码至少 6 位");
+    if (newPassword.length < 8) {
+      showError("新密码至少 8 位");
       return;
     }
     if (new TextEncoder().encode(newPassword).length > 72) {
@@ -722,6 +737,9 @@ async function deleteNovel(novelId) {
     delete state.registries[novelId];
     Object.keys(state.pendingChats).forEach((key) => {
       if (key.startsWith(`${novelId}:`)) delete state.pendingChats[key];
+    });
+    Object.keys(state.chatPages).forEach((key) => {
+      if (key.startsWith(`${novelId}:`)) delete state.chatPages[key];
     });
     if (state.novel && state.novel.id === novelId) {
       resetChapterEdit();
@@ -777,7 +795,10 @@ async function renderMain(main) {
         <textarea id="chat-input" placeholder="输入你想说的话"></textarea>
         <div class="composer-foot">
           <span class="composer-hint">Enter 发送 · Shift+Enter 换行</span>
-          <button class="btn" id="send-chat" type="button">发送</button>
+          <span class="composer-actions">
+            <button class="btn secondary" id="stop-chat" type="button" hidden>停止</button>
+            <button class="btn" id="send-chat" type="button">发送</button>
+          </span>
         </div>
       </div>
     </div>
@@ -997,6 +1018,54 @@ function pendingForCurrent() {
   return state.pendingChats[currentChatKey()] || null;
 }
 
+// 对话记录只增不减：默认只取最近一页，向上翻历史时再按 before 追加更早的一页。
+const CHAT_PAGE_SIZE = 200;
+
+function chatPage(key) {
+  if (!state.chatPages[key]) state.chatPages[key] = { messages: [], start: 0, total: 0 };
+  return state.chatPages[key];
+}
+
+function mergeChatTail(cache, history) {
+  const incoming = history.messages || [];
+  const total = typeof history.total === "number" ? history.total : (history.start || 0) + incoming.length;
+  const tailStart = typeof history.start === "number" ? history.start : Math.max(0, total - incoming.length);
+  if (!cache.messages.length || tailStart < cache.start) {
+    cache.messages = incoming.slice();
+    cache.start = tailStart;
+  } else {
+    // 保留已经向上翻出来的更早消息，只用新的尾部窗口替换末尾。
+    const prefix = cache.messages.slice(0, Math.max(0, tailStart - cache.start));
+    cache.messages = prefix.concat(incoming);
+    cache.start = tailStart - prefix.length;
+  }
+  cache.total = total;
+  return cache;
+}
+
+async function fetchChatTail(novelId, agentId) {
+  const key = chatKey(novelId, agentId);
+  const history = await api(`/api/novels/${novelId}/chat/${agentId}?limit=${CHAT_PAGE_SIZE}`, {
+    headers: authHeaders(),
+  });
+  const cache = mergeChatTail(chatPage(key), history);
+  return { ...history, messages: cache.messages, start: cache.start, total: cache.total };
+}
+
+async function fetchChatOlder(novelId, agentId) {
+  const key = chatKey(novelId, agentId);
+  const cache = chatPage(key);
+  if (cache.start <= 0) return null;
+  const history = await api(`/api/novels/${novelId}/chat/${agentId}?limit=${CHAT_PAGE_SIZE}&before=${cache.start}`, {
+    headers: authHeaders(),
+  });
+  const incoming = history.messages || [];
+  cache.messages = incoming.concat(cache.messages);
+  cache.start = typeof history.start === "number" ? history.start : Math.max(0, cache.start - incoming.length);
+  if (typeof history.total === "number") cache.total = history.total;
+  return { ...history, messages: cache.messages, start: cache.start, total: cache.total };
+}
+
 function turnMessages(messages, pending) {
   const list = messages || [];
   if (pending && pending.turnId) {
@@ -1048,11 +1117,36 @@ function appendChatBubble(log, item) {
   return bubble;
 }
 
-function paintChatLog(body, history) {
+function paintChatLog(body, history, { keepPosition = false } = {}) {
   const pending = pendingForCurrent();
   const messages = history.messages || [];
+  const previousHeight = body.scrollHeight;
+  const previousTop = body.scrollTop;
   body.innerHTML = `<div class="chat-log" id="chat-log"></div>`;
   const log = body.querySelector("#chat-log");
+  if (history.start > 0) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "btn secondary small chat-more";
+    more.textContent = `加载更早的消息（还有 ${history.start} 条）`;
+    more.addEventListener("click", async () => {
+      more.disabled = true;
+      const novelId = state.novel && state.novel.id;
+      const agentId = state.agentId;
+      if (!novelId) return;
+      try {
+        const merged = await fetchChatOlder(novelId, agentId);
+        if (!merged) return;
+        if (!state.novel || state.novel.id !== novelId || state.agentId !== agentId || state.view !== "chat") return;
+        paintChatLog(body, merged, { keepPosition: true });
+        syncSendButton();
+      } catch (err) {
+        more.disabled = false;
+        setError(err.message);
+      }
+    });
+    log.appendChild(more);
+  }
   const showOptimistic = pending && !historyHasUserMessage(messages, pending);
   if (!messages.length && !showOptimistic) {
     log.innerHTML = agentIntroHtml();
@@ -1084,13 +1178,61 @@ function paintChatLog(body, history) {
     bubble.textContent = `生成失败：${history.error || "请稍后重试"}`;
     log.appendChild(bubble);
   }
-  body.scrollTop = body.scrollHeight;
+  if (keepPosition) {
+    // 向上翻历史时保持原来的阅读位置，不要跳回最底部。
+    body.scrollTop = body.scrollHeight - previousHeight + previousTop;
+  } else {
+    body.scrollTop = body.scrollHeight;
+  }
 }
 
 function syncSendButton() {
+  const pending = pendingForCurrent();
   const send = document.querySelector("#send-chat");
-  if (!send) return;
-  send.disabled = Boolean(pendingForCurrent());
+  if (send) send.disabled = Boolean(pending);
+  const stop = document.querySelector("#stop-chat");
+  if (!stop) return;
+  stop.hidden = !pending;
+  stop.disabled = Boolean(pending && pending.stopping);
+  stop.textContent = pending && pending.stopping ? "停止中…" : "停止";
+}
+
+async function stopChat() {
+  const pending = pendingForCurrent();
+  if (!pending || pending.stopping || !state.novel) return;
+  const novelId = pending.novelId;
+  const agentId = pending.agentId;
+  pending.stopping = true;
+  syncSendButton();
+  setError("正在停止…");
+  let turnId = pending.turnId;
+  if (!turnId) {
+    // 发送接口还没返回 turn_id 时，先读一次对话记录拿到当前轮次编号。
+    try {
+      const current = await fetchChatTail(novelId, agentId);
+      turnId = current.turn_id || "";
+      if (turnId) pending.turnId = turnId;
+    } catch {
+      // 读不到时按下面的提示处理。
+    }
+  }
+  if (!turnId) {
+    pending.stopping = false;
+    syncSendButton();
+    setError("这一轮还没开始生成，请稍后再试。");
+    return;
+  }
+  try {
+    await api(`/api/novels/${novelId}/chat/${agentId}/stop`, {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ turn_id: turnId }),
+    });
+  } catch (err) {
+    pending.stopping = false;
+    syncSendButton();
+    setError(err.message);
+  }
 }
 
 function parseSseChunk(chunk) {
@@ -1152,7 +1294,7 @@ function refreshChatView(novelId, agentId) {
   if (!state.novel || state.novel.id !== novelId || state.agentId !== agentId || state.view !== "chat") return;
   const body = document.querySelector("#chat-body");
   if (!body) return;
-  api(`/api/novels/${novelId}/chat/${agentId}`, { headers: authHeaders() })
+  fetchChatTail(novelId, agentId)
     .then((history) => {
       if (!state.novel || state.novel.id !== novelId || state.agentId !== agentId || state.view !== "chat") return;
       state.viewWatchSignature = historySignature(history);
@@ -1210,6 +1352,17 @@ function handleStreamEvent(key, pending, event) {
     if (viewing) {
       refreshChatView(pending.novelId, pending.agentId);
       setError(event.message || "生成失败，请稍后重试");
+    }
+    syncSendButton();
+    return;
+  }
+  if (event.type === "cancelled") {
+    stopStream(current);
+    delete state.pendingChats[key];
+    stopPollingIfIdle();
+    if (viewing) {
+      refreshChatView(pending.novelId, pending.agentId);
+      setError("已停止生成，可以重新发送。");
     }
     syncSendButton();
     return;
@@ -1275,7 +1428,8 @@ function pendingNeedsPolling() {
 function historySignature(history) {
   const messages = history.messages || [];
   const last = messages.length ? messages[messages.length - 1] : null;
-  return [messages.length, last ? last.time : "", history.status || "", history.progress || "", history.turn_id || "", history.error || ""].join("|");
+  const count = typeof history.total === "number" ? history.total : messages.length;
+  return [count, last ? last.time : "", history.status || "", history.progress || "", history.turn_id || "", history.error || ""].join("|");
 }
 
 function ensureViewWatch() {
@@ -1294,7 +1448,7 @@ async function watchCurrentChat() {
   if (state.pendingChats[key]) return;
   let history;
   try {
-    history = await api(`/api/novels/${novelId}/chat/${agentId}`, { headers: authHeaders() });
+    history = await fetchChatTail(novelId, agentId);
   } catch {
     return;
   }
@@ -1324,7 +1478,7 @@ async function watchCurrentChat() {
 }
 
 async function renderChat(body) {
-  const history = await api(`/api/novels/${state.novel.id}/chat/${state.agentId}`, { headers: authHeaders() });
+  const history = await fetchChatTail(state.novel.id, state.agentId);
   // 等待接口期间页面可能已切换或重新渲染，旧容器作废时直接放弃。
   if (!body.isConnected || !state.novel || state.view !== "chat") return;
   const key = currentChatKey();
@@ -1350,8 +1504,10 @@ async function renderChat(body) {
   paintChatLog(body, history);
   ensureViewWatch();
   const send = document.querySelector("#send-chat");
+  const stop = document.querySelector("#stop-chat");
   const input = document.querySelector("#chat-input");
   send.addEventListener("click", sendChat);
+  if (stop) stop.addEventListener("click", stopChat);
   input.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
@@ -1384,7 +1540,7 @@ async function pollPendingChats() {
     if (pending.streaming) continue;
     let history;
     try {
-      history = await api(`/api/novels/${pending.novelId}/chat/${pending.agentId}`, { headers: authHeaders() });
+      history = await fetchChatTail(pending.novelId, pending.agentId);
     } catch {
       continue;
     }
@@ -1396,10 +1552,12 @@ async function pollPendingChats() {
       (typeof pending.beforeCount === "number" && history.turn_id !== pending.previousTurnId)
     );
     const interrupted = history.status === "interrupted";
-    if (replied || failed || interrupted) {
+    const cancelled = history.status === "cancelled";
+    if (replied || failed || interrupted || cancelled) {
       delete state.pendingChats[key];
       if (failed && history.error) pending.notice = history.error;
       if (interrupted) pending.notice = history.progress || "生成可能已中断，请重新发送。";
+      if (cancelled) pending.notice = "已停止生成，可以重新发送。";
     }
     const viewing = state.novel && state.novel.id === pending.novelId && state.agentId === pending.agentId && state.view === "chat";
     if (viewing) {
@@ -1408,6 +1566,7 @@ async function pollPendingChats() {
       syncSendButton();
       if (failed && history.error) setError(history.error);
       else if (interrupted) setError(history.progress || "生成可能已中断，请重新发送。");
+      else if (cancelled) setError("已停止生成，可以重新发送。");
       else if (replied) setError("");
       else if (pending.notice && state.pendingChats[key]) setError(pending.notice);
     }
@@ -1462,7 +1621,7 @@ async function sendChat() {
   showPendingLocally(message);
   syncSendButton();
   try {
-    const before = await api(`/api/novels/${novelId}/chat/${agentId}`, { headers: authHeaders() });
+    const before = await fetchChatTail(novelId, agentId);
     if (state.pendingChats[key]) {
       state.pendingChats[key].beforeCount = (before.messages || []).length;
       state.pendingChats[key].previousTurnId = before.turn_id || "";
@@ -2481,10 +2640,10 @@ async function renderSettings(body) {
   const options = state.providers.map((item) => `<option value="${item.id}" ${item.id === current.provider ? "selected" : ""}>${item.name}</option>`).join("");
   body.innerHTML = `
     <div class="panel-page form-page stack">
-      <p class="set-note">当前 Key：${current.api_key_masked || "尚未保存"}。获取可用模型时可使用已保存的 Key；保存设置时仍需填写 Key。</p>
+      <p class="set-note">当前 Key：${current.api_key_masked || "尚未保存"}。API Key 可以留空：已保存过时沿用原来的 Key，但保存前仍会先做连通测试。</p>
       <label>服务商<select id="provider">${options}</select></label>
       <label id="base-url-wrap">自定义地址<input id="base-url" placeholder="https://example.com/v1" value="${escapeHtml(isCustomProvider(current.provider) ? (current.base_url || "") : "")}" /></label>
-      <label>API Key<input id="api-key" type="password" placeholder="请填写 API Key" /></label>
+      <label>API Key<input id="api-key" type="password" placeholder="留空则沿用已保存的 Key" /></label>
       <div class="input-row">
         <button class="btn secondary" id="load-models" type="button">获取可用模型</button>
         <span class="hint-text muted" id="models-source">模型列表来源：获取后显示</span>

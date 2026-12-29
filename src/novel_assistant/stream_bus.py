@@ -51,7 +51,7 @@ class StreamBroker:
             elif kind == "delta":
                 channel.partial += str(payload.get("text") or "")
             subscribers = list(channel.subscribers)
-            if kind in {"done", "error"}:
+            if kind in {"done", "error", "cancelled"}:
                 self._channels.pop(key, None)
                 channel.subscribers.clear()
         for loop, queue in subscribers:
