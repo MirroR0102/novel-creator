@@ -377,3 +377,12 @@
 - 轮询：新增 `stopWorkbenchPolling` / `workbenchSignature` / `scheduleWorkbenchRefresh`，工作台页始终轮询（活跃 2.5s、空闲 6s，切换视图或 `resetAppState` 时停止）；数据签名不变不重绘，避免闪烁与焦点丢失。
 - 样式：`app.css` 新增 `.pipeline-card.running`、`.pipeline-live`、`.pipeline-progress`、`@keyframes pipeline-pulse` 与 reduced-motion 降级；`sw.js` 缓存 v39 → v40（12 个测试文件同步版本断言）。
 - 测试：新增 `tests/test_part25_workbench.py` 4 项（智能体状态点亮阶段与进度、章节计划/正文区分、后台自动核对点亮章节计划、空闲状态保持、前端轮询与样式断言）；全套 pytest 378 passed；无头 Chrome 冒烟确认大纲运行中卡片点亮、进度与动画生效、结束后恢复（截图 `.workbuddy/shots/workbench/`）。
+
+## 2026-12-30 圆桌会议（多智能体分轮讨论 + 主持总结）
+
+- 新模块 `roundtable.py`：`start_session(folder, topic=, agent_ids=, rounds=, session_factory=, fernet=, user_id=)` 校验议题（≤200 字）、轮数（1–3）、参与子智能体（2–6 位，来自登记表）；用后台线程顺序执行：每位参与者在每轮读取共享资料（`orchestrator._context_plan` 裁剪）与已有发言，按职责直接输出发言正文（不写文件、不输出 JSON）；最后一轮要求给出最终立场；全部发言结束后由主智能体（主持人）汇总为 JSON `{conclusion, consensus, disagreements, actions}`，解析失败时退回纯文本结论。会议完成写改动记录「圆桌会议：{议题}」。
+- 存储与状态：会议记录存 `圆桌/会议.json`（最多 10 场，不在共享资料展示，也不会进入智能体上下文）；运行状态复用 `conversations` 状态文件（agent_id=`roundtable`），停止通过 `orchestrator.request_turn_stop`；`reconcile_stale` 在读取状态时把进程重启后残留的 running 会议改为 interrupted。`studio._running_activity` 增加圆桌会议活动项，工作台可直接看到「正在工作：圆桌会议 · 第N轮 · 某智能体 发言中」。
+- API：`GET /api/novels/{id}/roundtable`（running/progress/最新会议/全部会议/可选智能体/限制）、`POST .../roundtable`（202，409 忙碌，400 校验或模型未配置，422 字段校验）、`POST .../roundtable/stop`。`schemas.RoundtableStartRequest` 约束字段范围。
+- 前端：侧栏「页面」新增「圆桌会议」（`state.view="roundtable"`，标题元信息同步）；页面含议题输入、参与智能体复选（默认大纲/世界观/人物设定）、轮数选择、开始/停止按钮；当前会议按轮展示每位成员发言（`fillMarkdown` 渲染），完成后展示纪要（结论/共识/分歧/下一步）；历史会议可点击切换；运行中每 2 秒轮询并按签名比对重绘，保留滚动位置；`resetAppState` 与 `renderShell` 清理轮询定时器。
+- 样式：`app.css` 新增 `.rt-*` 系列（表单、智能体卡片、运行横幅、发言卡片、纪要三栏、历史列表）；`sw.js` 缓存 v40 → v41（13 个测试文件同步）。
+- 测试：新增 `tests/test_part26_roundtable.py` 5 项（两轮讨论与主持总结、请求校验与忙碌 409、停止后标记已停止、重启残留会议标记中断与工作台活动、前端页面与样式断言）；全套 pytest 383 passed；无头 Chrome 冒烟（空状态、表单校验、已完成会议展示与纪要、运行中横幅与轮询更新为完成、历史切换）通过，截图在 `.workbuddy/shots/roundtable/`。

@@ -38,6 +38,10 @@ const state = {
   chapterPollTimer: null,
   workbenchPollTimer: null,
   workbenchSig: "",
+  roundtableSelected: "",
+  roundtableData: null,
+  roundtablePollTimer: null,
+  roundtableSig: "",
 };
 
 const THEME_KEY = "theme";
@@ -403,6 +407,13 @@ function resetAppState() {
     state.workbenchPollTimer = null;
   }
   state.workbenchSig = "";
+  if (state.roundtablePollTimer) {
+    clearTimeout(state.roundtablePollTimer);
+    state.roundtablePollTimer = null;
+  }
+  state.roundtableSelected = "";
+  state.roundtableData = null;
+  state.roundtableSig = "";
   state.novels = [];
   state.registries = {};
   state.expandedId = "";
@@ -470,6 +481,7 @@ async function selectNovel(novelId, agentId = "main", rerender = true) {
 
 async function renderShell() {
   stopWorkbenchPolling();
+  stopRoundtablePolling();
   const app = document.getElementById("app");
   app.innerHTML = "";
   const showFiles = state.view === "files" && Boolean(state.novel);
@@ -582,6 +594,17 @@ function renderSidebar(sidebar) {
         await renderShell();
       });
       sub.appendChild(studioBtn);
+      const roundtableBtn = document.createElement("button");
+      roundtableBtn.type = "button";
+      roundtableBtn.className = `agent-item ${state.novel && state.novel.id === novel.id && state.view === "roundtable" ? "active" : ""}`;
+      roundtableBtn.textContent = "圆桌会议";
+      roundtableBtn.addEventListener("click", async () => {
+        if (!(await selectNovel(novel.id, state.agentId, false))) return;
+        state.view = "roundtable";
+        state.roundtableSelected = "";
+        await renderShell();
+      });
+      sub.appendChild(roundtableBtn);
       const chaptersBtn = document.createElement("button");
       chaptersBtn.type = "button";
       chaptersBtn.className = `agent-item ${state.novel && state.novel.id === novel.id && state.view === "chapters" ? "active" : ""}`;
@@ -899,6 +922,7 @@ async function renderMain(main) {
   else if (state.view === "chapters") await renderChapters(main);
   else if (state.view === "workbench") await renderWorkbench(main.querySelector("#chat-body"));
   else if (state.view === "studio") await renderStudio(main.querySelector("#chat-body"));
+  else if (state.view === "roundtable") await renderRoundtable(main.querySelector("#chat-body"));
   else if (state.view === "custom") renderCustom(main.querySelector("#chat-body"));
   else await renderChat(main.querySelector("#chat-body"));
 }
@@ -1057,6 +1081,7 @@ function titleParts() {
   const novelTitle = state.novel.title;
   if (state.view === "workbench") return { crumb: novelTitle, title: "工作台" };
   if (state.view === "studio") return { crumb: novelTitle, title: "设定中心" };
+  if (state.view === "roundtable") return { crumb: novelTitle, title: "圆桌会议" };
   if (state.view === "chapters") return { crumb: novelTitle, title: "章节" };
   if (state.view === "files") return { crumb: novelTitle, title: "共享资料" };
   if (state.view === "custom") return { crumb: novelTitle, title: "自建子智能体" };
@@ -4042,6 +4067,284 @@ function paintWorkbench(body, data) {
   body.scrollTop = scrollTop;
   state.workbenchSig = workbenchSignature(data);
   scheduleWorkbenchRefresh(workbenchActive);
+}
+
+const ROUNDTABLE_STATUS_LABELS = {
+  running: "进行中",
+  done: "已完成",
+  failed: "失败",
+  cancelled: "已停止",
+  interrupted: "已中断",
+};
+
+function stopRoundtablePolling() {
+  if (state.roundtablePollTimer) {
+    clearTimeout(state.roundtablePollTimer);
+    state.roundtablePollTimer = null;
+  }
+}
+
+function roundtableSignature(data) {
+  const sessions = (data && data.sessions) || [];
+  return JSON.stringify({
+    running: Boolean(data && data.running),
+    progress: (data && data.progress) || "",
+    sessions: sessions.map((item) => [
+      item.id,
+      item.status,
+      (item.statements || []).length,
+      item.summary ? 1 : 0,
+      item.error || "",
+      item.progress || "",
+    ]),
+  });
+}
+
+function scheduleRoundtableRefresh(active) {
+  stopRoundtablePolling();
+  if (!active) return;
+  const novelId = state.novel && state.novel.id;
+  if (!novelId || state.view !== "roundtable") return;
+  state.roundtablePollTimer = setTimeout(async () => {
+    state.roundtablePollTimer = null;
+    if (!state.novel || state.novel.id !== novelId || state.view !== "roundtable") return;
+    let fresh;
+    try {
+      fresh = await api(`/api/novels/${novelId}/roundtable`, { headers: authHeaders() });
+    } catch {
+      if (state.novel && state.novel.id === novelId && state.view === "roundtable") scheduleRoundtableRefresh(true);
+      return;
+    }
+    if (!state.novel || state.novel.id !== novelId || state.view !== "roundtable") return;
+    const body = document.querySelector("#chat-body");
+    if (!body) return;
+    if (roundtableSignature(fresh) !== state.roundtableSig) paintRoundtable(body, fresh);
+    else scheduleRoundtableRefresh(Boolean(fresh.running));
+  }, 2000);
+}
+
+async function renderRoundtable(body) {
+  if (!state.novel) return;
+  const novelId = state.novel.id;
+  let data;
+  try {
+    data = await api(`/api/novels/${novelId}/roundtable`, { headers: authHeaders() });
+  } catch (err) {
+    if (!body.isConnected) return;
+    body.innerHTML = `<div class="panel-page"><div class="empty">${escapeHtml(err.message || "圆桌会议加载失败，请稍后重试。")}</div></div>`;
+    return;
+  }
+  if (!body.isConnected || !state.novel || state.novel.id !== novelId || state.view !== "roundtable") return;
+  paintRoundtable(body, data);
+}
+
+function paintRoundtable(body, data) {
+  state.roundtableData = data;
+  const sessions = data.sessions || [];
+  const running = Boolean(data.running);
+  const agents = data.agents || [];
+  const limits = data.limits || {};
+  const selected = sessions.find((item) => item.id === state.roundtableSelected) || sessions[0] || null;
+  if (selected) state.roundtableSelected = selected.id;
+
+  const defaultAgents = ["outline", "world", "characters"].filter((id) => agents.some((agent) => agent.id === id));
+  const checkedIds = defaultAgents.length >= 2 ? defaultAgents : agents.slice(0, 3).map((agent) => agent.id);
+  const disabledAttr = running ? " disabled" : "";
+  const agentsHtml = agents.length
+    ? agents
+        .map(
+          (agent) => `
+        <label class="rt-agent" title="${escapeHtml(agent.role || "")}">
+          <input type="checkbox" class="rt-agent-check" value="${escapeHtml(agent.id)}" ${checkedIds.includes(agent.id) ? "checked" : ""}${disabledAttr} />
+          <span class="rt-agent-name">${escapeHtml(agent.name)}</span>
+          <span class="rt-agent-role">${escapeHtml(agent.role || "")}</span>
+        </label>`
+        )
+        .join("")
+    : '<span class="muted">登记表里还没有子智能体。</span>';
+
+  const formHtml = running
+    ? `
+      <div class="rt-running">
+        <div class="rt-running-text"><span class="wb-pulse"></span>会议进行中：${escapeHtml(data.progress || "正在准备会议…")}</div>
+        <button class="btn secondary small" id="rt-stop" type="button">停止会议</button>
+      </div>`
+    : `
+      <div class="rt-form">
+        <label class="rt-field">
+          <span class="rt-label">会议议题</span>
+          <input id="rt-topic" type="text" maxlength="${Number(limits.max_topic_chars || 200)}" placeholder="例如：第 3 章主角的动机是否成立？接下来该往哪走？" />
+        </label>
+        <div class="rt-field">
+          <span class="rt-label">参与的子智能体（至少 ${Number(limits.min_participants || 2)} 位，最多 ${Number(limits.max_participants || 6)} 位）</span>
+          <div class="rt-agents">${agentsHtml}</div>
+        </div>
+        <div class="rt-form-foot">
+          <label class="rt-rounds">讨论轮数
+            <select id="rt-rounds">
+              <option value="1">1 轮</option>
+              <option value="2" selected>2 轮</option>
+              <option value="3">3 轮</option>
+            </select>
+          </label>
+          <button class="btn" id="rt-start" type="button">开始会议</button>
+        </div>
+        <div class="error" data-rt-error></div>
+      </div>`;
+
+  const statements = (selected && selected.statements) || [];
+  const totalRounds = Number((selected && selected.rounds) || 0);
+  const roundNumbers = [...new Set(statements.map((item) => Number(item.round) || 1))].sort((a, b) => a - b);
+  for (let roundNo = 1; roundNo <= totalRounds; roundNo += 1) {
+    if (!roundNumbers.includes(roundNo)) roundNumbers.push(roundNo);
+  }
+  roundNumbers.sort((a, b) => a - b);
+  const statementHtml = roundNumbers
+    .map((roundNo) => {
+      const items = statements.filter((item) => Number(item.round) === roundNo);
+      if (!items.length) return "";
+      const rows = items
+        .map((item) => {
+          const index = statements.indexOf(item);
+          return `
+            <article class="rt-statement">
+              <div class="rt-speaker">${escapeHtml(item.name || item.agent_id || "成员")}</div>
+              <div class="rt-statement-body md-body" data-rt-body="${index}"></div>
+            </article>`;
+        })
+        .join("");
+      return `<section class="rt-round"><div class="rt-round-head">第 ${roundNo} 轮</div>${rows}</section>`;
+    })
+    .join("");
+
+  const summary = selected && selected.summary;
+  const listHtml = (items) =>
+    items && items.length ? `<ul>${items.map((text) => `<li>${escapeHtml(text)}</li>`).join("")}</ul>` : '<p class="muted">无</p>';
+  const summaryHtml = summary
+    ? `
+      <section class="rt-summary">
+        <div class="rt-round-head">会议纪要</div>
+        ${summary.conclusion ? `<p class="rt-conclusion">${escapeHtml(summary.conclusion)}</p>` : ""}
+        <div class="rt-summary-grid">
+          <div class="rt-summary-col"><h4>共识</h4>${listHtml(summary.consensus)}</div>
+          <div class="rt-summary-col"><h4>分歧</h4>${listHtml(summary.disagreements)}</div>
+          <div class="rt-summary-col"><h4>下一步</h4>${listHtml(summary.actions)}</div>
+        </div>
+      </section>`
+    : "";
+  const progressLine =
+    selected && selected.status === "running"
+      ? `<div class="rt-progress"><span class="wb-pulse"></span>${escapeHtml(selected.progress || data.progress || "正在进行…")}</div>`
+      : "";
+  const errorLine = selected && selected.error ? `<div class="error">${escapeHtml(selected.error)}</div>` : "";
+  const detailHtml = selected
+    ? `
+      <section class="rt-detail">
+        <div class="rt-detail-head">
+          <div>
+            <div class="rt-detail-topic">${escapeHtml(selected.topic || "")}</div>
+            <div class="rt-detail-meta">${escapeHtml(selected.created_at || "")} · ${selected.rounds || 0} 轮 · ${(selected.participants || [])
+              .map((item) => escapeHtml(item.name || item.id))
+              .join("、")}</div>
+          </div>
+          <span class="rt-status ${escapeHtml(selected.status || "")}">${escapeHtml(ROUNDTABLE_STATUS_LABELS[selected.status] || selected.status || "")}</span>
+        </div>
+        ${progressLine}${errorLine}
+        ${statementHtml || (selected.status === "running" ? "" : '<div class="muted">本次会议没有发言记录。</div>')}
+        ${summaryHtml}
+      </section>`
+    : `<div class="studio-empty"><div class="studio-empty-title">还没有会议记录</div><p class="muted studio-empty-hint">填写议题、选择参与的智能体和轮数，开始第一场圆桌会议。</p></div>`;
+
+  const historyHtml = sessions.length
+    ? sessions
+        .map(
+          (item) => `
+        <button class="rt-session ${selected && item.id === selected.id ? "active" : ""}" type="button" data-rt-session="${escapeHtml(item.id)}">
+          <span class="rt-session-topic">${escapeHtml(item.topic || "未命名议题")}</span>
+          <span class="rt-session-meta">${escapeHtml(item.created_at || "")} · ${item.rounds || 0} 轮 · ${(item.participants || []).length} 人 · ${escapeHtml(ROUNDTABLE_STATUS_LABELS[item.status] || item.status || "")}</span>
+        </button>`
+        )
+        .join("")
+    : '<div class="muted">还没有会议记录。</div>';
+
+  const scrollTop = body.scrollTop;
+  body.innerHTML = `
+    <div class="panel-page rt-page">
+      <section class="rt-intro">
+        <div class="section-head"><h3>圆桌会议</h3><span class="muted">多位子智能体分轮发言，主智能体汇总共识与分歧</span></div>
+        ${formHtml}
+      </section>
+      ${detailHtml}
+      <section class="rt-history">
+        <div class="section-head"><h3>历史会议</h3><span class="muted">最近 ${sessions.length} 场</span></div>
+        <div class="rt-session-list">${historyHtml}</div>
+      </section>
+    </div>
+  `;
+  body.scrollTop = scrollTop;
+
+  if (statements.length) {
+    body.querySelectorAll("[data-rt-body]").forEach((node) => {
+      const item = statements[Number(node.dataset.rtBody)];
+      if (item) fillMarkdown(node, item.content || "");
+    });
+  }
+
+  const startBtn = body.querySelector("#rt-start");
+  if (startBtn) {
+    startBtn.addEventListener("click", async () => {
+      const topicInput = body.querySelector("#rt-topic");
+      const topic = ((topicInput && topicInput.value) || "").trim();
+      const picked = [...body.querySelectorAll(".rt-agent-check:checked")].map((el) => el.value);
+      const roundsSelect = body.querySelector("#rt-rounds");
+      const rounds = Number((roundsSelect && roundsSelect.value) || 2);
+      const errBox = body.querySelector("[data-rt-error]");
+      const fail = (message) => {
+        if (errBox) errBox.textContent = message;
+      };
+      if (!topic) return fail("请先填写会议议题。");
+      if (picked.length < Number(limits.min_participants || 2)) {
+        return fail(`至少选择 ${Number(limits.min_participants || 2)} 位参与的子智能体。`);
+      }
+      startBtn.disabled = true;
+      fail("");
+      try {
+        const res = await api(`/api/novels/${state.novel.id}/roundtable`, {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ topic, agents: picked, rounds }),
+        });
+        state.roundtableSelected = res.session_id || "";
+        await renderRoundtable(body);
+      } catch (err) {
+        startBtn.disabled = false;
+        fail(err.message || "无法开始会议");
+      }
+    });
+  }
+  const stopBtn = body.querySelector("#rt-stop");
+  if (stopBtn) {
+    stopBtn.addEventListener("click", async () => {
+      stopBtn.disabled = true;
+      try {
+        await api(`/api/novels/${state.novel.id}/roundtable/stop`, {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: "{}",
+        });
+      } catch (err) {
+        stopBtn.disabled = false;
+      }
+    });
+  }
+  body.querySelectorAll("[data-rt-session]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.roundtableSelected = btn.dataset.rtSession || "";
+      paintRoundtable(body, state.roundtableData || data);
+    });
+  });
+  state.roundtableSig = roundtableSignature(data);
+  scheduleRoundtableRefresh(running);
 }
 
 async function renderStudio(body) {

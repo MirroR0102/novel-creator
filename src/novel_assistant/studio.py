@@ -191,6 +191,18 @@ def _running_activity(folder: Path) -> list[dict]:
                     "progress": status.get("progress") or "正在生成…",
                 }
             )
+    try:
+        meeting = load_status(folder, "roundtable")
+    except Exception:  # noqa: BLE001
+        meeting = {}
+    if meeting.get("status") == "running":
+        activity.append(
+            {
+                "agent_id": "roundtable",
+                "name": "圆桌会议",
+                "progress": meeting.get("progress") or "正在开会…",
+            }
+        )
     return activity
 
 

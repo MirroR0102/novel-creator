@@ -14,6 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from novel_assistant import chapters as chapters_module
+from novel_assistant import roundtable
 from novel_assistant.chapters import (
     ChapterConflictError,
     chapter_write_guard,
@@ -46,7 +47,7 @@ from novel_assistant.export_files import (
     decode_upload,
     parse_docx,
 )
-from novel_assistant.llm_client import LlmError
+from novel_assistant.llm_client import LlmError, ensure_llm_ready
 from novel_assistant.models import Novel, User, utcnow
 from novel_assistant.orchestrator import (
     ChatBusyError,
@@ -88,6 +89,7 @@ from novel_assistant.schemas import (
     NovelFileUpdate,
     NovelFileVersionDetail,
     NovelPublic,
+    RoundtableStartRequest,
 )
 from novel_assistant.workspace import (
     FileConflictError,
@@ -402,6 +404,68 @@ def get_studio(
     except WorkspaceError as exc:
         _raise_workspace(exc)
     raise HTTPException(status_code=500, detail="无法读取工作台数据")
+
+
+@router.get("/{novel_id}/roundtable")
+def get_roundtable(
+    novel_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """圆桌会议：当前状态、历史会议记录与可选参与的子智能体。"""
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        return roundtable.get_state(_folder(request, current_user, novel))
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    raise HTTPException(status_code=500, detail="无法读取圆桌会议")
+
+
+@router.post("/{novel_id}/roundtable", status_code=status.HTTP_202_ACCEPTED)
+def start_roundtable(
+    novel_id: str,
+    payload: RoundtableStartRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """开始一场圆桌会议：多位子智能体分轮发言，主智能体汇总结论。"""
+    novel = _owned_novel(novel_id, current_user, db)
+    folder = _folder(request, current_user, novel)
+    try:
+        ensure_llm_ready(db, request.app.state.fernet, current_user.id)
+        return roundtable.start_session(
+            folder,
+            topic=payload.topic,
+            agent_ids=payload.agents,
+            rounds=payload.rounds,
+            session_factory=request.app.state.session_factory,
+            fernet=request.app.state.fernet,
+            user_id=current_user.id,
+        )
+    except roundtable.RoundtableBusyError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message) from None
+    except LlmError as exc:
+        _raise_llm(exc)
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    raise HTTPException(status_code=500, detail="无法开始圆桌会议")
+
+
+@router.post("/{novel_id}/roundtable/stop")
+def stop_roundtable(
+    novel_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        return {"stopped": roundtable.stop_session(_folder(request, current_user, novel))}
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    raise HTTPException(status_code=500, detail="无法停止圆桌会议")
 
 
 @router.get("/{novel_id}/files/history", response_model=NovelFileHistoryList)

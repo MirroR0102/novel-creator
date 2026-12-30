@@ -405,3 +405,19 @@ class NovelFileRestoreResponse(BaseModel):
     path: str
     content: str
     restored: ChapterVersionItem
+
+
+class RoundtableStartRequest(BaseModel):
+    topic: str = Field(min_length=1, max_length=200)
+    agents: list[str] = Field(min_length=2, max_length=6)
+    rounds: int = Field(default=2, ge=1, le=3)
+
+    @field_validator("topic")
+    @classmethod
+    def _validate_topic(cls, value: str) -> str:
+        cleaned = " ".join(value.replace("\r", " ").replace("\n", " ").split())
+        if not cleaned:
+            raise ValueError("请先填写会议议题")
+        if len(cleaned) > 200:
+            raise ValueError("会议议题最多 200 个字符")
+        return cleaned
