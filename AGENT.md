@@ -67,7 +67,7 @@
 - 阶段：T1–T5 已由测试智能体验收通过；T6 部署完成，线上地址 `https://39.105.54.92/`（阿里云轻量应用服务器，无域名，2026-12-28 启用 IP 地址 HTTPS 证书，certbot 定时续期）。四部分优化（① HTTPS、② 上传与账号安全、③ 流式输出、④ 章节管理）与共享资料历史版本、PDF 导出等都已提交推送并部署到线上。2026-12-29 完成一轮 10 项修复并部署：PDF 中文字体移出仓库（改用 `NOVEL_PDF_FONT` 指向服务器固定目录）、自建子智能体名称安全生成 graph 并在创建时 `compile()` 自检、`PUT /api/novels/{id}/files/{path}` 收紧（内容上限、来源由服务端决定、章节走冲突检查）、备份脚本改用一致性快照、单 worker 约束写进 systemd 与文档、共享资料与章节保存加 per-file 锁、对话摘要刷新移出锁、`.gitignore` 与 `.env.example` 修正。
 - 项目 Bot：项目-小说生成助手
 - 项目群：未建（用户说只建一个 Bot）
-- 下一步：没有待做的既定项；后续可按建议做界面样式改造（纸墨风格）或其它新功能。改动前后的线上验证：`https://39.105.54.92/health`、`https://39.105.54.92/sw.js`（CACHE=novel-assistant-v29）。Git 远程为 `https://github.com/MirroR0102/novel-creator.git`。
+- 下一步：没有待做的既定项；后续可按建议做界面样式改造（纸墨风格）或其它新功能。改动前后的线上验证：`https://39.105.54.92/health`、`https://39.105.54.92/sw.js`（CACHE=novel-assistant-v32）。Git 远程为 `https://github.com/MirroR0102/novel-creator.git`。
 
 ## 任务拆分
 
@@ -300,3 +300,12 @@
 - 历史版本不再静默跳过：新增 `workspace.snapshot_before_overwrite`，旧内容超过 2MB 时返回提示并写进改动记录「（原内容超过 2MB，本次未保存历史版本）」；`write_shared_file`、`save_chapter_content`、章节与设定文件恢复都走它，快照异常也会记「本次未能保存历史版本」。
 - 依赖锁定：`requirements.lock.txt` 按线上 venv `pip freeze --all` 生成（含传递依赖，精确 `==`，剔除 pip/setuptools/wheel 与 pytest 及其配套包），`requirements.txt` 只留直接依赖下限并移除 pytest，新增 `requirements-dev.txt`（`-r requirements.txt` + pytest）。部署说明第 2 节改为按锁文件安装并新增 2.1 节升级流程（改 `requirements.txt` → `.venv/bin/pip install --upgrade -r requirements.txt` → `pip freeze --all | grep -vE ...` 重新生成 → 提交 → 按第 7 节部署）；`deploy/env.production.example`、`.env.example` 增加 `LLM_ALLOWED_HOSTS`，部署说明新增 3.2 节说明内网限制与白名单。
 - 测试：新增 `tests/test_part17_ssrf_limits_deps.py` 16 项（私网/回环/元数据/域名解析到内网/多 IP 任一命中共拒绝、白名单按主机与网段放开、公网 IP 可用、同主机重定向可跟随、跳内网与跨站点重定向被拦（含流式）、`/api/llm/test` 返回可读错误、章节超限 413 且不落地、共享资料 3MB 仍可导入、docx 解码后复核、章节与设定文件历史超限提示、前端与锁文件断言）；`tests/conftest.py` 新增 autouse 白名单 `127.0.0.1,::1`（假模型服务器在本机）。`sw.js` 缓存 v28 → v29，7 个测试文件同步。
+
+### 第十六部分：整体巡检修复（停止竞态 / SSE 收尾 / 委托心跳 / 设置页模型） — 已完成（已提交）
+
+- 停止竞态：`conversations.mark_turn_stopping` 在同一把对话锁内先确认状态仍为 running（未超时）且轮次一致再写「正在停止…」；生成线程刚好已经写完 done/cancelled/error 时返回 None，停止接口回 409，不再把已结束状态覆盖回 running 导致页面一直转圈。`orchestrator.request_turn_stop` 只在取消开关仍登记时设置并返回布尔值，避免为已结束轮次留下残留事件。
+- SSE 收尾：`chat_stream` 收到 `cancelled` 事件后立即结束生成器（原来只对 done/error 结束，停止后连接会继续挂到超时）。
+- 委托生成心跳：`run_main_agent` 调用子智能体期间启动守护心跳线程（间隔复用 `STATUS_TOUCH_INTERVAL_SECONDS`），同时刷新子智能体状态文件与主对话进度（`on_progress`），长章节生成超过 20 分钟不再被误判为「已中断」或允许并发重发；`run_sub_agent` 抛错/正常结束时先停心跳再写最终状态，避免心跳把已完成状态改回 running。
+- 设置页：模型下拉初始化与「获取可用模型」时保留已保存但不在预置/返回列表里的模型并默认选中（原来会被悄悄换成列表第一个）；选项中的模型名、服务商名、当前 Key 掩码统一 `escapeHtml`。
+- 测试：新增 `tests/test_part20_review_fixes.py` 5 项（停止不覆盖已结束状态、`mark_turn_stopping` 要求 running、cancelled 后 SSE 连接自行结束、委托期间主/子状态文件 mtime 被心跳刷新、设置页源码断言）；`node --check app.js` 通过；全套 pytest 288 passed；`sw.js` 缓存 v31 → v32，8 个测试文件同步。
+- 仍属已知限制（本次未改）：模型输出的 `writes` 若包含非法路径会让该轮生成报错（回复已流式显示但未落最终记录）；DNS 重绑定类 SSRF 理论上仍可绕过保存时的地址校验；非流式的调度规划阶段点停止需等该次请求返回后才生效。

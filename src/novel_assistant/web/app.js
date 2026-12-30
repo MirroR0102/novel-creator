@@ -2637,10 +2637,10 @@ async function renderSettings(body) {
     const provider = state.providers.find((item) => item.id === id);
     return Boolean(provider && provider.requires_base_url);
   };
-  const options = state.providers.map((item) => `<option value="${item.id}" ${item.id === current.provider ? "selected" : ""}>${item.name}</option>`).join("");
+  const options = state.providers.map((item) => `<option value="${escapeHtml(item.id)}" ${item.id === current.provider ? "selected" : ""}>${escapeHtml(item.name)}</option>`).join("");
   body.innerHTML = `
     <div class="panel-page form-page stack">
-      <p class="set-note">当前 Key：${current.api_key_masked || "尚未保存"}。API Key 可以留空：已保存过时沿用原来的 Key，但保存前仍会先做连通测试。</p>
+      <p class="set-note">当前 Key：${escapeHtml(current.api_key_masked || "尚未保存")}。API Key 可以留空：已保存过时沿用原来的 Key，但保存前仍会先做连通测试。</p>
       <label>服务商<select id="provider">${options}</select></label>
       <label id="base-url-wrap">自定义地址<input id="base-url" placeholder="https://example.com/v1" value="${escapeHtml(isCustomProvider(current.provider) ? (current.base_url || "") : "")}" /></label>
       <label>API Key<input id="api-key" type="password" placeholder="留空则沿用已保存的 Key" /></label>
@@ -2663,15 +2663,22 @@ async function renderSettings(body) {
     </div>
   `;
   const providerSelect = body.querySelector("#provider");
-  const fillModels = (models) => {
+  const fillModels = (models, { includeCurrent = false } = {}) => {
     const select = body.querySelector("#model");
-    const list = models.length ? models : (state.providers.find((item) => item.id === providerSelect.value)?.models || []);
-    select.innerHTML = list.map((name) => `<option value="${name}" ${name === current.model ? "selected" : ""}>${name}</option>`).join("");
+    const list = models.length ? [...models] : [...(state.providers.find((item) => item.id === providerSelect.value)?.models || [])];
+    // 已保存的模型可能不在预置名单里（从服务商拉取后保存的，或自定义服务商）：
+    // 打开设置页时保留它并默认选中，避免点保存时被悄悄换成列表里的第一个模型。
+    if (includeCurrent && current.model && !list.includes(current.model)) {
+      list.unshift(current.model);
+    }
+    const selected = current.model && list.includes(current.model) ? current.model : (list[0] || "");
+    // 模型名来自服务商返回或已保存的设置，必须转义后再拼进选项。
+    select.innerHTML = list.map((name) => `<option value="${escapeHtml(name)}" ${name === selected ? "selected" : ""}>${escapeHtml(name)}</option>`).join("");
   };
-  const syncCustom = () => {
+  const syncCustom = (preserveSaved = false) => {
     const provider = state.providers.find((item) => item.id === providerSelect.value);
     body.querySelector("#base-url-wrap").style.display = provider && provider.requires_base_url ? "flex" : "none";
-    fillModels(provider ? provider.models : []);
+    fillModels(provider ? provider.models : [], { includeCurrent: preserveSaved });
   };
   const customAddressMissing = () => {
     if (!isCustomProvider(providerSelect.value)) return false;
@@ -2692,7 +2699,7 @@ async function renderSettings(body) {
     setError("");
     syncCustom();
   });
-  syncCustom();
+  syncCustom(true);
   const sourceHint = body.querySelector("#models-source");
   body.querySelector("#load-models").addEventListener("click", async () => {
     if (customAddressMissing()) return;
@@ -2705,7 +2712,7 @@ async function renderSettings(body) {
         headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(settingsPayload(body, false)),
       });
-      fillModels(result.models || []);
+      fillModels(result.models || [], { includeCurrent: true });
       const source = result.source === "remote" ? "服务商返回" : (result.source === "builtin" ? "预置名单" : (result.source || "未知"));
       sourceHint.textContent = `模型列表来源：${source}`;
       setError("");

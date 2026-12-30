@@ -29,7 +29,7 @@ from novel_assistant.conversations import (
     MAX_HISTORY_PAGE,
     load_history_page,
     load_status,
-    save_status,
+    mark_turn_stopping,
 )
 from novel_assistant.deps import get_current_user, get_db
 from novel_assistant.export_files import (
@@ -571,7 +571,7 @@ async def chat_stream(
                     yield ": ping\n\n"
                     continue
                 yield sse(event)
-                if event.get("type") in {"done", "error"}:
+                if event.get("type") in {"done", "error", "cancelled"}:
                     return
         finally:
             broker.unsubscribe(key, queue)
@@ -606,6 +606,10 @@ def stop_chat(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="当前没有正在生成的轮次")
     if current["turn_id"] and current["turn_id"] != payload.turn_id:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="要停止的轮次已经结束")
+    # 先在同一把对话锁内把仍在运行的轮次标成「正在停止…」：如果生成线程已经写完
+    # done/cancelled/error，这里不会再把它覆盖回 running（否则页面会一直转圈）。
+    if mark_turn_stopping(folder, agent_id, turn_id=current["turn_id"] or payload.turn_id) is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="当前没有正在生成的轮次")
     # 子智能体被主智能体调用时，它自己的 turn_id 形如 delegated-<主轮次>-<随机后缀>；
     # 这时要停的是主智能体那一轮，子智能体会跟着一起结束。
     target_turn = payload.turn_id
@@ -613,14 +617,8 @@ def stop_chat(
         parent_turn = target_turn[len("delegated-") :].rsplit("-", 1)[0]
         if parent_turn:
             target_turn = parent_turn
-    request_turn_stop(target_turn)
-    save_status(
-        folder,
-        agent_id,
-        status="running",
-        progress="正在停止…",
-        turn_id=current["turn_id"] or payload.turn_id,
-    )
+    if not request_turn_stop(target_turn):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="要停止的轮次已经结束")
     request.app.state.stream_broker.publish(
         stream_key(folder, agent_id),
         {"type": "progress", "text": "正在停止…"},

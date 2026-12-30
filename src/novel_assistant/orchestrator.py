@@ -56,9 +56,14 @@ def register_turn(turn_id: str) -> None:
         _cancel_events.setdefault(turn_id, threading.Event())
 
 
-def request_turn_stop(turn_id: str) -> None:
+def request_turn_stop(turn_id: str) -> bool:
+    """给仍在登记中的轮次设置取消开关；这一轮早已结束时返回 False，不留残留记录。"""
     with _cancel_guard:
-        _cancel_events.setdefault(turn_id, threading.Event()).set()
+        event = _cancel_events.get(turn_id)
+        if event is None:
+            return False
+        event.set()
+        return True
 
 
 def turn_stop_requested(turn_id: str) -> bool:
@@ -416,18 +421,33 @@ def run_main_agent(
             if agent is None:
                 continue
             sub_turn = _begin_delegated_turn(folder, agent, message, turn_id, should_stop)
+            agent_name = str(agent.get("name") or agent_id)
+            # 委托子智能体期间主智能体的 on_delta 不会触发（汇总阶段才有增量），
+            # 子智能体自己也在长生成；用独立心跳同时刷新两边状态，避免超过 20 分钟后被当成已中断。
+            heartbeat_stop = threading.Event()
+            heartbeat = threading.Thread(
+                target=_heartbeat_loop,
+                args=(folder, agent_id, sub_turn, agent_name, on_progress, heartbeat_stop),
+                name=f"novel-heartbeat-{sub_turn[:12]}",
+                daemon=True,
+            )
+            heartbeat.start()
             try:
-                result = run_sub_agent(
-                    folder=folder,
-                    agent=agent,
-                    message=message,
-                    db=db,
-                    fernet=fernet,
-                    user_id=user_id,
-                    on_progress=on_progress,
-                    turn_id=sub_turn,
-                    should_stop=should_stop,
-                )
+                try:
+                    result = run_sub_agent(
+                        folder=folder,
+                        agent=agent,
+                        message=message,
+                        db=db,
+                        fernet=fernet,
+                        user_id=user_id,
+                        on_progress=on_progress,
+                        turn_id=sub_turn,
+                        should_stop=should_stop,
+                    )
+                finally:
+                    heartbeat_stop.set()
+                    heartbeat.join(timeout=2.0)
             except Exception as exc:
                 _finish_delegated_turn(
                     folder,
@@ -530,6 +550,24 @@ def _begin_delegated_turn(
             )
         time.sleep(0.3)
     return sub_turn
+
+
+def _heartbeat_loop(
+    folder: Path,
+    agent_id: str,
+    sub_turn: str,
+    agent_name: str,
+    on_progress,
+    stop_event: threading.Event,
+) -> None:
+    """委托子智能体期间定期刷新主对话与子智能体状态文件的 updated_at。"""
+    while not stop_event.wait(STATUS_TOUCH_INTERVAL_SECONDS):
+        try:
+            save_status(folder, agent_id, status="running", progress=DELEGATED_PROGRESS, turn_id=sub_turn)
+            if on_progress is not None:
+                on_progress(f"正在调用「{agent_name}」")
+        except (WorkspaceError, OSError):
+            logger.debug("刷新委托生成状态失败", exc_info=True)
 
 
 def _finish_delegated_turn(

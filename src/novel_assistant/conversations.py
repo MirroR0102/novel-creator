@@ -173,6 +173,35 @@ def save_status(
     return payload
 
 
+def mark_turn_stopping(folder: Path, agent_id: str, turn_id: str | None = None) -> dict[str, str] | None:
+    """把仍在运行的对话标成「正在停止…」。
+
+    在同一把对话锁内先确认状态仍为 running（未超时）且轮次一致再写入：
+    如果生成线程刚好已经写完 done/cancelled/error，这里什么都不改并返回 None，
+    避免停止请求把已经结束的状态覆盖回 running，导致页面一直显示正在生成。
+    """
+    ensure_novel_alive(folder)
+    with agent_lock(folder, agent_id):
+        payload = _read_status_raw(folder, agent_id)
+        if not _status_is_active(payload):
+            return None
+        current_turn = str(payload.get("turn_id") or "")
+        if turn_id is not None and current_turn and current_turn != turn_id:
+            return None
+        updated = {
+            "status": "running",
+            "progress": "正在停止…",
+            "turn_id": current_turn or (turn_id or ""),
+            "error": "",
+            "updated_at": _now(),
+        }
+        _atomic_write(
+            status_path(folder, agent_id),
+            json.dumps(updated, ensure_ascii=False, indent=2) + "\n",
+        )
+        return updated
+
+
 def load_status(folder: Path, agent_id: str) -> dict[str, str]:
     path = status_path(folder, agent_id)
     idle = {"status": "idle", "progress": "", "turn_id": "", "error": "", "updated_at": ""}
