@@ -45,6 +45,8 @@ python -m venv .venv
 网页：打开 `http://127.0.0.1:8000/`。
 健康检查：打开 `http://127.0.0.1:8000/health`。
 
+演示小说（可选）：`.\.venv\Scripts\python.exe scripts\seed_demo_novel.py` 会在本地数据目录创建账号 `demo`（密码 `demo12345`）和演示小说《雾港来信》，用于查看结构化设定、章节卡与审稿清单等新界面；可重复运行重置。
+
 云服务器部署见 `deploy/部署说明.md`。依赖分三份：`requirements.txt`（直接依赖与最低版本）、`requirements.lock.txt`（生产锁定版本，服务器按它安装）、`requirements-dev.txt`（本地开发与 pytest，含 `-r requirements.txt`）。
 
 ## 快速链接
