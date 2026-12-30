@@ -342,4 +342,4 @@ def test_frontend_uses_sse_streaming_with_polling_fallback(client):
     assert "streaming" in css
     assert "stream-blink" in css
     worker = client.get("/sw.js").text
-    assert "novel-assistant-v38" in worker
+    assert "novel-assistant-v39" in worker

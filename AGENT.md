@@ -357,3 +357,10 @@
 - 编辑器提示文案改为「手动保存或完成编辑后更新字数、进度与写作卡核对」。
 - 侧栏字号：分组标题「对话」「页面」（`.group-label`）11px → 14px、颜色改为 `--ink-soft`；子项（`.agent-item`，如主智能体、大纲等）14px → 13px、内边距略收紧。
 - 测试：`tests/test_part22_auto_backfill.py` 的 `_setup` 将 `MIN_INTERVAL_SECONDS` 设为 0.3 以隔离冷却；`tests/test_part23_writing.py` 改为断言「自动保存不触发核对、手动保存触发」与「间隔内不重复调用模型、到期后用最新正文核对」；`sw.js` 缓存 v37 → v38，11 个测试文件同步版本断言；全套 pytest 370 passed；无头 Chrome 确认侧栏分组 14px/600、子项 13px。
+
+## 2026-12-30 共享资料可编辑（大纲 / 世界观 / 人物设定）
+
+- 后端：`NovelFilePublic` 增加 `mtime` 字段，`GET /files/{path}` 与 `PUT /files/{path}` 均返回当前文件 mtime；`workspace.py` 新增 `FileConflictError`、`file_mtime` 与 `shared_write_guard(folder, base_mtime)`，`PUT /files/{path}` 对非章节文件也做 mtime 冲突检查（带 `base_mtime` 且文件已被别处更新时返回 409；不带 `base_mtime` 的旧调用保持原行为，导入/脚本不受影响）。改动记录、登记表仍拒绝直接覆盖；章节文件继续走原章节冲突检查与自动核对。
+- 前端共享资料页：`SNAPSHOT_FILES`（大纲、世界观、人物设定）新增「编辑」按钮（`#edit-file`），进入页内编辑器（复用章节编辑器的 `.chapter-editor` 样式与字号/行距/底色偏好）：独立工具栏「完成 / 保存状态 / 字数 / 保存」、`#file-editor` 文本域、Ctrl/Cmd+S 保存、保存状态「有未保存修改 / 正在保存… / 已保存 / 保存失败」。保存调用 `PUT /files/{path}`，带 `base_mtime` 与摘要「手动编辑 {path}」，成功后写改动记录并让旧内容进入历史版本（复用既有 `/files/history`）；409 时保留草稿并提示文件已在别处更新。
+- 联动：点「完成」时若有未保存修改先保存，失败可确认放弃或继续编辑；切换文件、切换小说/智能体、打开设置、退出登录、删除小说前调用 `confirmDiscardFileEdit()` 提示放弃或继续；`beforeunload` 同时检查章节与共享资料未保存状态；编辑器沿用 `editor-prefs` 排版设置，修改保存后 `/shared`、设定中心过期标记与智能体上下文自动使用新内容。
+- 测试：新增 `tests/test_part24_shared_edit.py` 4 项（mtime 冲突 409 与不带 mtime 兼容、保存写历史版本与改动记录、改动记录拒绝覆盖且章节仍要求 mtime、前端编辑入口与缓存版本断言）；`sw.js` 缓存 v38 → v39，11 个测试文件同步；全套 pytest 374 passed；无头 Chrome 冒烟（编辑大纲 → 未保存提示 → 保存成功 → 完成回阅读 → 历史出现手动编辑版本 → 带未保存修改切换文件弹确认并放弃）通过，截图在 `.workbuddy/shots/shared_edit/`。

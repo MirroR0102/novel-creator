@@ -85,6 +85,8 @@ class NovelPublic(BaseModel):
 class NovelFilePublic(BaseModel):
     path: str
     content: str
+    # 文件当前 mtime，供共享资料编辑器保存时做冲突检查；文件不存在时为 None。
+    mtime: float | None = None
 
 
 class NovelFileUpdate(BaseModel):

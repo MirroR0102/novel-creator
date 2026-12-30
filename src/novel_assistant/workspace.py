@@ -94,6 +94,37 @@ class WorkspaceError(Exception):
         self.message = message
 
 
+class FileConflictError(WorkspaceError):
+    """共享资料保存冲突：文件已在别处更新。"""
+
+
+def file_mtime(folder: Path, relative: str) -> float | None:
+    """文件当前修改时间；文件不存在时返回 None。"""
+    ensure_novel_alive(folder)
+    path = folder / _safe_relative_path(relative)
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def shared_write_guard(folder: Path, base_mtime: float | None) -> Callable[[Path], None]:
+    """共享资料保存的冲突检查：带上 base_mtime 时，文件已被别处更新就拒绝覆盖。
+
+    不带 base_mtime 时保持旧行为（导入、智能体写入等内部流程直接覆盖）。
+    返回的函数在 workspace 的文件锁内、覆盖之前执行。
+    """
+
+    def guard(path: Path) -> None:
+        ensure_novel_alive(folder)
+        if base_mtime is None or not path.is_file():
+            return
+        if abs(path.stat().st_mtime - float(base_mtime)) > 1e-6:
+            raise FileConflictError("文件已在别处更新，请刷新页面查看最新内容后再保存")
+
+    return guard
+
+
 def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 

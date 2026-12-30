@@ -90,11 +90,13 @@ from novel_assistant.schemas import (
     NovelPublic,
 )
 from novel_assistant.workspace import (
+    FileConflictError,
     WorkspaceError,
     add_custom_agent,
     bootstrap_novel,
     chapter_relative,
     delete_novel_workspace,
+    file_mtime,
     list_file_history,
     load_registry,
     read_file_history,
@@ -102,6 +104,7 @@ from novel_assistant.workspace import (
     read_text,
     resolve_novel_path,
     restore_file_history,
+    shared_write_guard,
     write_shared_file,
 )
 
@@ -470,11 +473,12 @@ def get_file(
     db: Session = Depends(get_db),
 ) -> NovelFilePublic:
     novel = _owned_novel(novel_id, current_user, db)
+    folder = _folder(request, current_user, novel)
     try:
-        content = read_text(_folder(request, current_user, novel), file_path)
+        content = read_text(folder, file_path)
     except WorkspaceError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=exc.message) from exc
-    return NovelFilePublic(path=file_path, content=content)
+    return NovelFilePublic(path=file_path, content=content, mtime=file_mtime(folder, file_path))
 
 
 @router.put("/{novel_id}/files/{file_path:path}", response_model=NovelFilePublic)
@@ -498,7 +502,7 @@ def update_file(
         guard = (
             chapter_write_guard(folder, payload.base_mtime, require_mtime=True)
             if chapter_relative(file_path)
-            else None
+            else shared_write_guard(folder, payload.base_mtime)
         )
         content = write_shared_file(
             folder,
@@ -509,13 +513,13 @@ def update_file(
             source="manual",
             guard=guard,
         )
-    except ChapterConflictError as exc:
+    except (ChapterConflictError, FileConflictError) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message) from None
     except WorkspaceError as exc:
         _raise_workspace(exc)
     if chapter_relative(file_path):
         _auto_backfill(request, current_user, db, folder, file_path)
-    return NovelFilePublic(path=file_path, content=content)
+    return NovelFilePublic(path=file_path, content=content, mtime=file_mtime(folder, file_path))
 
 
 @router.post("/{novel_id}/agents/generate-prompt", response_model=GeneratePromptResponse)

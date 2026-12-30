@@ -7,6 +7,11 @@ const state = {
   novel: null,
   agentId: "main",
   filePath: "大纲.md",
+  fileEditing: false,
+  fileDraft: "",
+  fileOriginal: "",
+  fileMtime: 0,
+  fileSaving: false,
   chapterPath: "",
   chapterEditing: false,
   chapterDraft: "",
@@ -220,8 +225,10 @@ function hasModelKey() {
 
 async function openSettingsView() {
   if (!(await confirmDiscardChapterEdit())) return;
+  if (!(await confirmDiscardFileEdit())) return;
   closeGearMenu();
   resetChapterEdit();
+  resetFileEdit();
   state.view = "settings";
   state.sidebarOpen = false;
   state.filesOpen = false;
@@ -239,7 +246,7 @@ async function boot() {
     if (event.key === "Escape") closeGearMenu();
   });
   window.addEventListener("beforeunload", (event) => {
-    if (!chapterEditDirty()) return;
+    if (!chapterEditDirty() && !fileEditDirty()) return;
     event.preventDefault();
     event.returnValue = "";
   });
@@ -395,6 +402,11 @@ function resetAppState() {
   state.novel = null;
   state.agentId = "main";
   state.filePath = "大纲.md";
+  state.fileEditing = false;
+  state.fileDraft = "";
+  state.fileOriginal = "";
+  state.fileMtime = 0;
+  state.fileSaving = false;
   state.chapterPath = "";
   state.chapterEditing = false;
   state.chapterDraft = "";
@@ -434,7 +446,9 @@ async function loadApp() {
 
 async function selectNovel(novelId, agentId = "main", rerender = true) {
   if (!(await confirmDiscardChapterEdit())) return false;
+  if (!(await confirmDiscardFileEdit())) return false;
   resetChapterEdit();
+  resetFileEdit();
   state.novel = state.novels.find((item) => item.id === novelId) || await api(`/api/novels/${novelId}`, { headers: authHeaders() });
   state.registries[novelId] = await api(`/api/novels/${novelId}/agents`, { headers: authHeaders() });
   state.expandedId = novelId;
@@ -619,6 +633,7 @@ function renderSidebar(sidebar) {
   });
   sidebar.querySelector("#logout").addEventListener("click", async () => {
     if (!(await confirmDiscardChapterEdit())) return;
+    if (!(await confirmDiscardFileEdit())) return;
     closeGearMenu();
     resetAppState();
     state.user = null;
@@ -760,6 +775,7 @@ async function deleteNovel(novelId) {
   if (!novel) return;
   const deletingCurrent = Boolean(state.novel && state.novel.id === novelId);
   if (deletingCurrent && !(await confirmDiscardChapterEdit())) return;
+  if (deletingCurrent && !(await confirmDiscardFileEdit())) return;
   const ok = await confirmDialog({
     title: "删除小说",
     message: `确定删除小说「${novel.title}」吗？删除后，这本小说的共享资料、对话记录和子智能体都会一起删除，且不能恢复。`,
@@ -3064,6 +3080,108 @@ async function downloadChapter(chapter) {
   }
 }
 
+function fileEditDirty() {
+  return state.fileEditing && state.fileDraft !== state.fileOriginal;
+}
+
+function resetFileEdit() {
+  state.fileEditing = false;
+  state.fileDraft = "";
+  state.fileOriginal = "";
+  state.fileMtime = 0;
+  state.fileSaving = false;
+}
+
+async function confirmDiscardFileEdit() {
+  if (!fileEditDirty()) return true;
+  const ok = await confirmDialog({
+    title: "放弃修改",
+    message: `「${state.filePath}」还有未保存的修改，确定放弃吗？`,
+    confirmText: "放弃修改",
+    cancelText: "继续编辑",
+    danger: true,
+  });
+  if (!ok) return false;
+  resetFileEdit();
+  return true;
+}
+
+async function enterFileEdit() {
+  const novelId = state.novel && state.novel.id;
+  const path = state.filePath;
+  if (!novelId || !path) return;
+  try {
+    const file = await api(`/api/novels/${novelId}/files/${encodePath(path)}`, { headers: authHeaders() });
+    if (!state.novel || state.novel.id !== novelId || state.filePath !== path) return;
+    state.fileEditing = true;
+    state.fileDraft = file.content || "";
+    state.fileOriginal = file.content || "";
+    state.fileMtime = typeof file.mtime === "number" ? file.mtime : 0;
+    state.fileSaving = false;
+    await renderShell();
+  } catch (err) {
+    setError(err.message);
+  }
+}
+
+async function saveSharedFile() {
+  const novelId = state.novel && state.novel.id;
+  const path = state.filePath;
+  if (!novelId || !path || !state.fileEditing || state.fileSaving) return false;
+  if (state.fileDraft === state.fileOriginal) return true;
+  const content = state.fileDraft;
+  const baseMtime = state.fileMtime;
+  state.fileSaving = true;
+  const stateNode = document.querySelector("#file-save-state");
+  const saveBtn = document.querySelector("#save-file");
+  if (stateNode) stateNode.textContent = "正在保存…";
+  if (saveBtn) saveBtn.disabled = true;
+  try {
+    const result = await api(`/api/novels/${novelId}/files/${encodePath(path)}`, {
+      method: "PUT",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ content, summary: `手动编辑 ${path}`, base_mtime: baseMtime }),
+    });
+    if (!state.fileEditing || state.filePath !== path) return true;
+    state.fileOriginal = content;
+    if (result && typeof result.mtime === "number") state.fileMtime = result.mtime;
+    if (stateNode) stateNode.textContent = "已保存";
+    showToast(`已保存「${path}」`);
+    return true;
+  } catch (err) {
+    if (state.fileEditing && state.filePath === path) {
+      if (stateNode) stateNode.textContent = "保存失败";
+      setError(err.message);
+    }
+    return false;
+  } finally {
+    if (state.fileEditing && state.filePath === path) {
+      state.fileSaving = false;
+      if (saveBtn && saveBtn.isConnected) saveBtn.disabled = false;
+    }
+  }
+}
+
+async function finishFileEdit() {
+  if (state.fileSaving) return;
+  if (fileEditDirty()) {
+    setError("");
+    const saved = await saveSharedFile();
+    if (!saved) {
+      const discard = await confirmDialog({
+        title: "保存失败",
+        message: "当前无法保存到服务器，仍要离开编辑吗？未保存的修改会丢失。",
+        confirmText: "放弃修改",
+        cancelText: "继续编辑",
+        danger: true,
+      });
+      if (!discard) return;
+    }
+  }
+  resetFileEdit();
+  await renderShell();
+}
+
 async function renderFiles(main) {
   const shared = await api(`/api/novels/${state.novel.id}/shared`, { headers: authHeaders() });
   if (!main.isConnected) return;
@@ -3072,15 +3190,25 @@ async function renderFiles(main) {
   const body = main.querySelector("#chat-body");
   const actions = main.querySelector("#head-actions");
   const canHistory = SNAPSHOT_FILES.includes(state.filePath);
-  actions.innerHTML = `
-    <label class="btn secondary small">上传文件<input id="import-file" type="file" accept="${IMPORT_ACCEPT}" hidden /></label>
-    ${canHistory ? '<button class="btn secondary small" id="file-history" type="button">历史</button>' : ""}
-    <button class="btn secondary small" id="export-open" type="button">导出</button>
-  `;
-  actions.querySelector("#import-file").addEventListener("change", importSharedFile);
-  actions.querySelector("#export-open").addEventListener("click", openExportDialog);
-  const historyBtn = actions.querySelector("#file-history");
-  if (historyBtn) historyBtn.addEventListener("click", () => openFileHistoryDialog(state.filePath));
+  // 只有大纲、世界观、人物设定可以在线编辑；改动记录、章节目录与章节正文各有入口。
+  const canEdit = canHistory;
+  if (state.fileEditing && !canEdit) resetFileEdit();
+  if (state.fileEditing) {
+    actions.innerHTML = "";
+  } else {
+    actions.innerHTML = `
+      ${canEdit ? '<button class="btn small" id="edit-file" type="button">编辑</button>' : ""}
+      <label class="btn secondary small">上传文件<input id="import-file" type="file" accept="${IMPORT_ACCEPT}" hidden /></label>
+      ${canHistory ? '<button class="btn secondary small" id="file-history" type="button">历史</button>' : ""}
+      <button class="btn secondary small" id="export-open" type="button">导出</button>
+    `;
+    actions.querySelector("#import-file").addEventListener("change", importSharedFile);
+    actions.querySelector("#export-open").addEventListener("click", openExportDialog);
+    const historyBtn = actions.querySelector("#file-history");
+    if (historyBtn) historyBtn.addEventListener("click", () => openFileHistoryDialog(state.filePath));
+    const editBtn = actions.querySelector("#edit-file");
+    if (editBtn) editBtn.addEventListener("click", () => { void enterFileEdit(); });
+  }
 
   const rail = document.querySelector("#file-rail");
   if (rail) {
@@ -3095,6 +3223,12 @@ async function renderFiles(main) {
       btn.className = `file-rail-item ${path === state.filePath ? "active" : ""}`;
       btn.textContent = path;
       btn.addEventListener("click", async () => {
+        if (path === state.filePath) {
+          state.filesOpen = false;
+          return;
+        }
+        if (!(await confirmDiscardFileEdit())) return;
+        resetFileEdit();
         state.filePath = path;
         state.filesOpen = false;
         await renderShell();
@@ -3103,12 +3237,66 @@ async function renderFiles(main) {
     });
   }
 
+  if (state.fileEditing) {
+    body.innerHTML = `
+      <div class="panel-page files-page">
+        <div class="error" data-error></div>
+        <div class="chapter-reader-head row editor-toolbar">
+          <button class="btn secondary" id="finish-file-edit" type="button">完成</button>
+          <span class="editor-save-state" id="file-save-state" role="status"></span>
+          <div class="tool-right">
+            <span class="muted" id="file-editor-words"></span>
+            <button class="btn" id="save-file" type="button">保存</button>
+          </div>
+        </div>
+        <div class="chapter-editor" id="file-editor-wrap">
+          <textarea id="file-editor" spellcheck="false" placeholder="在这里编辑共享资料…"></textarea>
+          <div class="chapter-editor-meta muted">
+            <span>保存后写入改动记录${canHistory ? "，旧内容进入历史版本" : ""}；字数、设定中心与智能体上下文都会使用最新内容。</span>
+          </div>
+        </div>
+      </div>
+    `;
+    const editor = body.querySelector("#file-editor");
+    const wrap = body.querySelector("#file-editor-wrap");
+    const wordsNode = body.querySelector("#file-editor-words");
+    const stateNode = body.querySelector("#file-save-state");
+    const saveBtn = body.querySelector("#save-file");
+    editor.value = state.fileDraft;
+    applyEditorPrefs(wrap, readEditorPrefs());
+    const syncWords = () => {
+      wordsNode.textContent = `${formatNumber(countDraftWords(state.fileDraft))} 字`;
+    };
+    const save = async () => {
+      setError("");
+      const ok = await saveSharedFile();
+      if (ok) syncWords();
+    };
+    editor.addEventListener("input", () => {
+      state.fileDraft = editor.value;
+      syncWords();
+      if (stateNode) stateNode.textContent = state.fileDraft === state.fileOriginal ? "" : "有未保存修改";
+    });
+    syncWords();
+    if (state.fileDraft !== state.fileOriginal && stateNode) stateNode.textContent = "有未保存修改";
+    saveBtn.addEventListener("click", () => { void save(); });
+    body.querySelector("#finish-file-edit").addEventListener("click", () => { void finishFileEdit(); });
+    body.querySelector(".files-page").addEventListener("keydown", (event) => {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && (event.key === "s" || event.key === "S")) {
+        event.preventDefault();
+        void save();
+      }
+    });
+    editor.focus();
+    return;
+  }
+
   body.innerHTML = `
     <div class="panel-page">
       <div class="error" data-error></div>
       <article class="file-article md-body" id="file-article"></article>
       <div class="file-actions row">
-        <span class="muted">共享资料只读展示；上传支持 txt / md / docx，共享资料单个不超过 10MB，章节文件不超过 2MB。</span>
+        <span class="muted">大纲、世界观、人物设定可在页面内直接编辑并保留历史版本；章节请到「章节」页编辑。上传支持 txt / md / docx，共享资料单个不超过 10MB，章节文件不超过 2MB。</span>
       </div>
     </div>
   `;
