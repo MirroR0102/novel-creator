@@ -155,6 +155,22 @@ def _refresh_memory(
         logger.debug("刷新对话摘要失败：%s", agent_id, exc_info=True)
 
 
+def _schedule_folder_backfill(folder: Path, session_factory, fernet, user_id: str, db: Session) -> None:
+    """智能体对话可能直接写入章节正文；本轮结束后补一次自动核对扫描。"""
+    try:
+        from novel_assistant import chapter_backfill
+
+        ensure_llm_ready(db, fernet, user_id)
+        chapter_backfill.schedule_stale(
+            folder,
+            session_factory=session_factory,
+            fernet=fernet,
+            user_id=user_id,
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("扫描待核对章节失败", exc_info=True)
+
+
 def _tail_clip(text: str, limit: int) -> str:
     """保留开头标题和最近的条目，用于改动记录这种只关心最新内容的文件。"""
     if len(text) <= limit:
@@ -791,7 +807,7 @@ def run_chat_turn_in_background(
                 logger.debug("推送对话事件失败", exc_info=True)
 
     try:
-        execute_chat_turn(
+        result = execute_chat_turn(
             folder=folder,
             agent_id=agent_id,
             message=message,
@@ -802,6 +818,8 @@ def run_chat_turn_in_background(
             on_event=forward if on_event is not None else None,
             card_task=card_task,
         )
+        if card_task is None and not result.get("cancelled"):
+            _schedule_folder_backfill(folder, session_factory, fernet, user_id, db)
     except Exception as exc:  # noqa: BLE001  失败原因已写入状态文件
         logger.info("后台生成结束但未成功：%s", exc)
         error_text = exc.message if isinstance(exc, (LlmError, WorkspaceError)) else "生成失败，请稍后重试"

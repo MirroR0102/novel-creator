@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import re
 import time
 from pathlib import Path
@@ -98,6 +99,7 @@ from novel_assistant.workspace import (
 )
 
 router = APIRouter(prefix="/api/novels", tags=["novels"])
+logger = logging.getLogger(__name__)
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 ALLOWED_UPLOAD_SUFFIXES = {".txt", ".md", ".markdown", ".docx"}
@@ -216,6 +218,25 @@ def _start_turn(
         card_task=card_task,
     )
     return turn_id
+
+
+def _auto_backfill(request: Request, current_user, db: Session, folder: Path, relative: str) -> None:
+    """章节正文保存后自动核对写前计划；没有写作卡或未配置模型时静默跳过。"""
+    from novel_assistant import chapter_backfill, orchestrator
+
+    try:
+        if not chapter_relative(relative):
+            return
+        orchestrator.ensure_llm_ready(db, request.app.state.fernet, current_user.id)
+        chapter_backfill.schedule(
+            folder,
+            relative,
+            session_factory=request.app.state.session_factory,
+            fernet=request.app.state.fernet,
+            user_id=current_user.id,
+        )
+    except Exception:  # noqa: BLE001 自动核对不能影响正文保存
+        logger.debug("安排章节自动核对失败：%s", relative, exc_info=True)
 
 
 @router.get("", response_model=list[NovelPublic])
@@ -481,6 +502,8 @@ def update_file(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message) from None
     except WorkspaceError as exc:
         _raise_workspace(exc)
+    if chapter_relative(file_path):
+        _auto_backfill(request, current_user, db, folder, file_path)
     return NovelFilePublic(path=file_path, content=content)
 
 
@@ -746,9 +769,10 @@ def update_chapter_content(
 ) -> dict:
     """手动编辑已有章节，写回原文件并返回更新后的章节信息。"""
     novel = _owned_novel(novel_id, current_user, db)
+    folder = _folder(request, current_user, novel)
     try:
-        return save_chapter_content(
-            _folder(request, current_user, novel),
+        saved = save_chapter_content(
+            folder,
             payload.path,
             payload.content,
             payload.base_mtime,
@@ -758,7 +782,8 @@ def update_chapter_content(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message) from None
     except WorkspaceError as exc:
         _raise_workspace(exc)
-    raise HTTPException(status_code=500, detail="无法保存章节")
+    _auto_backfill(request, current_user, db, folder, payload.path)
+    return saved
 
 
 @router.get("/{novel_id}/chapters/history", response_model=ChapterHistoryList)
@@ -807,9 +832,10 @@ def restore_chapter_history_version(
 ) -> dict:
     """把章节恢复到某个历史版本；恢复前会把当前内容也存入历史。"""
     novel = _owned_novel(novel_id, current_user, db)
+    folder = _folder(request, current_user, novel)
     try:
-        return restore_chapter_history(
-            _folder(request, current_user, novel),
+        restored = restore_chapter_history(
+            folder,
             payload.path,
             version_id,
             payload.base_mtime,
@@ -818,7 +844,8 @@ def restore_chapter_history_version(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message) from None
     except WorkspaceError as exc:
         _raise_workspace(exc)
-    raise HTTPException(status_code=500, detail="无法恢复章节版本")
+    _auto_backfill(request, current_user, db, folder, payload.path)
+    return restored
 
 
 @router.post("/{novel_id}/chapters/next", response_model=ChapterContinueResponse, status_code=status.HTTP_202_ACCEPTED)
@@ -959,6 +986,8 @@ async def import_file(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message) from None
     except WorkspaceError as exc:
         _raise_workspace(exc)
+    if chapter_relative(target):
+        _auto_backfill(request, current_user, db, folder, target)
     return NovelFilePublic(path=target, content=saved)
 
 

@@ -78,13 +78,15 @@ def test_chapters_page_merges_cards_and_body_into_one_list():
     assert ".chapter-card-cols" in css
     assert ".chapter-item-side" in css
     assert "flex-direction: row" not in css
-    assert "novel-assistant-v35" in (WEB / "sw.js").read_text(encoding="utf-8")
+    assert "novel-assistant-v36" in (WEB / "sw.js").read_text(encoding="utf-8")
 
 
 def test_card_only_chapter_reader_has_placeholder_and_action():
     script = (WEB / "app.js").read_text(encoding="utf-8")
     assert "这一章还没有正文" in script
-    assert 'confirmText: exists ? "回填实际结果 / 重试" : "确认并开始写作"' in script
+    assert 'confirmText: "重新核对"' in script
+    assert 'confirmText: "确认并开始写作"' in script
+    assert "重新核对" in script
 
 
 def test_shared_fixture_helper_keeps_card_json_for_agents(tmp_path):

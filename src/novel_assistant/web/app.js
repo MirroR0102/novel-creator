@@ -28,6 +28,7 @@ const state = {
   pollTimer: null,
   viewWatchTimer: null,
   viewWatchSignature: "",
+  chapterPollTimer: null,
 };
 
 const THEME_KEY = "theme";
@@ -381,6 +382,10 @@ function resetAppState() {
   if (state.viewWatchTimer) {
     clearInterval(state.viewWatchTimer);
     state.viewWatchTimer = null;
+  }
+  if (state.chapterPollTimer) {
+    clearTimeout(state.chapterPollTimer);
+    state.chapterPollTimer = null;
   }
   state.novels = [];
   state.registries = {};
@@ -1723,7 +1728,7 @@ async function startChapterCardTask(number, action, revision = "") {
 
 const CARD_STATUS_LABELS = {
   planned: "待确认", confirmed: "待写", draft: "初稿（未审稿）",
-  backfill_pending: "待回填", backfill_failed: "回填失败", reviewed: "已审稿",
+  backfill_pending: "核对中", backfill_failed: "核对未完成", reviewed: "已审稿",
 };
 const CARD_PILL_STATUS = {
   planned: "planned", confirmed: "planned", draft: "draft",
@@ -1735,15 +1740,34 @@ function chapterStatusMeta(status) {
   return { pill, label: CARD_STATUS_LABELS[status] || CHAPTER_STATUS_LABELS[status] || status || "未写" };
 }
 
+function chapterCardEffectiveStatus(card) {
+  if (card.stale && card.status !== "backfill_failed" && card.status !== "backfill_pending") {
+    return "backfill_pending";
+  }
+  return card.status;
+}
+
 function chapterCardHtml(card, options = {}) {
   const line = (label, value) => `<p><b>${label}：</b>${escapeHtml(Array.isArray(value) ? value.join("；") : String(value || "暂无"))}</p>`;
   const actual = card.backfill;
-  const meta = chapterStatusMeta(card.status);
+  const meta = chapterStatusMeta(chapterCardEffectiveStatus(card));
+  const staleNote = card.status === "backfill_pending" || (card.stale && card.status !== "backfill_failed")
+    ? '<span class="chapter-card-stale">正在自动核对正文…</span>'
+    : "";
+  const canWrite = card.status === "planned" || card.status === "confirmed";
+  const canRetry = card.status === "backfill_failed";
+  const actionButton = canWrite || canRetry
+    ? `<button class="btn secondary" type="button" data-card-action="${escapeHtml(card.revision || "")}" data-card-number="${card.chapter}">${canRetry ? "重新核对" : "确认卡片后开始写作"}</button>`
+    : "";
+  const actualHtml = actual
+    ? line("目标达成", actual.goal_outcome || actual.summary) + line("冲突结果", actual.conflict_outcome)
+      + line("伏笔状态", actual.foreshadowing_outcome) + line("实际字数", actual.words)
+    : `<p class="muted">${meta.label === "核对中" ? "正在自动核对…" : "尚未核对"}</p>`;
   return `<details class="progress-card chapter-writing-card"${options.open ? " open" : ""}>
     <summary class="chapter-card-summary">
       <span class="chapter-card-title">第${card.chapter}章写作卡 · ${escapeHtml(card.title)}</span>
       ${statusPill(meta.pill, meta.label)}
-      ${card.stale ? '<span class="chapter-card-stale">正文已变化，可重新回填</span>' : ""}
+      ${staleNote}
     </summary>
     <div class="chapter-card-body">
       <div class="chapter-card-cols">
@@ -1753,13 +1777,12 @@ function chapterCardHtml(card, options = {}) {
           ${line("人物", card.characters)}${line("伏笔", card.foreshadowing)}${line("关键场景", card.scenes)}
         </div>
         <div class="chapter-card-col">
-          <h4>正文实际结果</h4>
-          ${actual ? line("摘要", actual.summary) + line("冲突结果", actual.conflict_outcome)
-            + line("伏笔回收", actual.foreshadowing_outcome) + line("实际字数", actual.words) : '<p class="muted">尚未回填</p>'}
+          <h4>计划核对</h4>
+          ${actualHtml}
         </div>
       </div>
       ${card.error ? `<p class="error">${escapeHtml(card.error)}</p>` : ""}
-      <button class="btn secondary" type="button" data-card-action="${escapeHtml(card.revision || "")}" data-card-number="${card.chapter}">操作章节卡</button>
+      ${actionButton}
     </div>
   </details>`;
 }
@@ -1769,17 +1792,81 @@ function bindChapterCards(root, cards, chapters) {
     const card = cards.find((item) => item.chapter === Number(btn.dataset.cardNumber));
     if (!card) return;
     const exists = chapters.some((item) => item.path === card.filename);
-    btn.textContent = exists ? "回填实际结果 / 重试" : "确认卡片后开始写作";
+    if (!exists) {
+      btn.textContent = "确认卡片后开始写作";
+      btn.addEventListener("click", async () => {
+        if (!await confirmDialog({ title: "确认卡片后开始写作",
+          message: "确认以上写前计划？确认后将按卡片写作，写完后会自动核对实际结果。",
+          confirmText: "确认并开始写作", cancelText: "取消" })) return;
+        btn.disabled = true;
+        try { await startChapterCardTask(card.chapter, "write", card.revision); }
+        catch (err) { btn.disabled = false; setError(err.message); }
+      });
+      return;
+    }
+    if (card.status !== "backfill_failed") {
+      btn.remove();
+      return;
+    }
+    btn.textContent = "重新核对";
     btn.addEventListener("click", async () => {
-      const action = exists ? "backfill" : "write";
-      if (!await confirmDialog({ title: exists ? "回填实际结果 / 重试" : "确认卡片后开始写作",
-        message: exists ? "AI 将依据当前正文更新实际摘要、冲突结果和伏笔回收，保留写前计划。" : "确认以上写前计划？确认后将按卡片写作，并自动回填实际结果。",
-        confirmText: exists ? "回填实际结果 / 重试" : "确认并开始写作", cancelText: "取消" })) return;
+      if (!await confirmDialog({ title: "重新核对",
+        message: "AI 将重新核对当前正文与写前计划，更新目标达成、冲突结果与伏笔状态。",
+        confirmText: "重新核对", cancelText: "取消" })) return;
       btn.disabled = true;
-      try { await startChapterCardTask(card.chapter, action, card.revision); }
+      try { await startChapterCardTask(card.chapter, "backfill", card.revision); }
       catch (err) { btn.disabled = false; setError(err.message); }
     });
   });
+}
+
+function stopChapterPolling() {
+  if (state.chapterPollTimer) {
+    clearTimeout(state.chapterPollTimer);
+    state.chapterPollTimer = null;
+  }
+}
+
+function chapterCardsPending(cards) {
+  return (cards || []).some((card) => card.status === "backfill_pending"
+    || (card.stale && card.status !== "backfill_failed"));
+}
+
+function scheduleChapterRefresh(info) {
+  stopChapterPolling();
+  if (!chapterCardsPending(info && info.cards)) return;
+  const novelId = state.novel && state.novel.id;
+  if (!novelId || state.view !== "chapters") return;
+  state.chapterPollTimer = setTimeout(async () => {
+    state.chapterPollTimer = null;
+    if (!state.novel || state.novel.id !== novelId || state.view !== "chapters") return;
+    let fresh;
+    try {
+      fresh = await api(`/api/novels/${novelId}/chapters`, { headers: authHeaders() });
+    } catch {
+      return;
+    }
+    if (!state.novel || state.novel.id !== novelId || state.view !== "chapters") return;
+    if (state.chapterEditing || state.chapterHistoryOpen) {
+      scheduleChapterRefresh(fresh);
+      return;
+    }
+    if (state.chapterPath) {
+      const chapter = (fresh.chapters || []).find((item) => item.path === state.chapterPath);
+      const card = (chapter && chapter.card)
+        || (fresh.cards || []).find((item) => item.filename === state.chapterPath) || null;
+      const holder = document.querySelector("#reader-card");
+      if (holder && card) {
+        const details = holder.querySelector("details");
+        const open = details ? details.open : !chapter;
+        holder.innerHTML = chapterCardHtml(card, { open });
+        bindChapterCards(holder, fresh.cards || [], fresh.chapters || []);
+      }
+      scheduleChapterRefresh(fresh);
+      return;
+    }
+    await renderShell();
+  }, 2000);
 }
 
 function chapterRows(info) {
@@ -1833,6 +1920,7 @@ async function renderChapters(main) {
     } else {
       await renderChapterReader(body, info, state.chapterPath);
     }
+    if (!state.chapterEditing && !state.chapterHistoryOpen) scheduleChapterRefresh(info);
     return;
   }
   const rows = chapterRows(info);
@@ -1944,6 +2032,7 @@ async function renderChapters(main) {
     });
   }
   const continueBtn = actions.querySelector("#continue-next");
+  scheduleChapterRefresh(info);
   if (!continueBtn) return;
   continueBtn.addEventListener("click", async () => {
     continueBtn.disabled = true;
@@ -1995,7 +2084,7 @@ async function renderChapterReader(body, info, path) {
         </div>
       </div>
       <div id="reader-card">${card ? chapterCardHtml(card, { open: !chapter }) : ""}</div>
-      ${chapter && !card && chapter.number ? '<button class="btn secondary" id="reader-generate-card" type="button">为本章生成对照卡，再回填实际结果</button>' : ""}
+      ${chapter && !card && chapter.number ? '<button class="btn secondary" id="reader-generate-card" type="button">为本章生成对照卡</button>' : ""}
       <article class="file-article md-body" id="chapter-reader">正在读取…</article>
     </div>
   `;
@@ -2933,8 +3022,8 @@ const CHAPTER_STATUS_LABELS = {
   confirmed: "待写",
   drafting: "写作中",
   draft: "初稿",
-  backfill_pending: "待回填",
-  backfill_failed: "回填失败",
+  backfill_pending: "核对中",
+  backfill_failed: "核对未完成",
   reviewed: "已审",
   written: "已写",
 };

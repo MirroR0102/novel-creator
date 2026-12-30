@@ -300,7 +300,7 @@ def test_frontend_import_checks_chapter_limit():
     assert "MAX_CHAPTER_BYTES" in script
     assert "该章节文件超过" in script
     assert "章节文件不超过 2MB" in script
-    assert '"novel-assistant-v35"' in (ROOT / "src" / "novel_assistant" / "web" / "sw.js").read_text(encoding="utf-8")
+    assert '"novel-assistant-v36"' in (ROOT / "src" / "novel_assistant" / "web" / "sw.js").read_text(encoding="utf-8")
 
 
 # ---------- 三、依赖锁版本 ----------

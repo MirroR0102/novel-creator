@@ -22,7 +22,8 @@ def plan(number=1, filename=None):
 
 
 def result():
-    return {"summary": "林夏突破封锁", "conflict_outcome": "获得通行证", "foreshadowing_outcome": ["F1 尚未回收"]}
+    return {"goal_outcome": "达成：林夏突破封锁", "conflict_outcome": "获得通行证",
+            "foreshadowing_outcome": ["F1 尚未回收"]}
 
 
 @pytest.fixture()
@@ -50,7 +51,7 @@ def test_plan_confirm_write_and_actual_results_are_separate(folder):
     assert saved["status"] == "draft"
     assert saved["goal"] == card["goal"]
     assert saved["conflict"] == card["conflict"]
-    assert saved["backfill"]["summary"] == result()["summary"]
+    assert saved["backfill"]["goal_outcome"] == result()["goal_outcome"]
     assert saved["backfill"]["words"] == list_chapters(folder)["chapters"][0]["words"]
     assert saved["body_digest"] == digest((folder / saved["filename"]).read_text(encoding="utf-8"))
     assert list_chapters(folder)["chapters"][0]["card"]["status"] == "draft"
@@ -148,20 +149,28 @@ def test_cancellation_during_backfill_keeps_body_and_allows_retry(folder):
     assert load_card(folder, 1)["status"] == "draft"
 
 
-def test_backfill_does_not_commit_result_for_a_changed_body(folder):
+def test_backfill_discards_result_for_changed_body_and_checks_latest(folder):
     run(folder, "generate", [plan()])
     write_shared_file(folder, "章节/第1章.md", "原正文", "用户", "写入")
     card = load_card(folder, 1)
+    calls = {"count": 0}
 
     def complete(messages):
-        write_shared_file(folder, card["filename"], "另一个智能体改后的正文", "世界观", "改写")
-        return json.dumps(result(), ensure_ascii=False)
+        calls["count"] += 1
+        if calls["count"] == 1:
+            write_shared_file(folder, card["filename"], "另一个智能体改后的正文", "世界观", "改写")
+            return json.dumps({**result(), "goal_outcome": "旧正文结果"}, ensure_ascii=False)
+        assert "另一个智能体改后的正文" in messages[-1]["content"]
+        return json.dumps({**result(), "goal_outcome": "新正文结果"}, ensure_ascii=False)
 
     reply = execute_task(folder, task_preflight(folder, 1, "backfill", card["revision"]), complete,
                          "资料", lambda _: None, lambda: False)
-    assert "失败" in reply
-    assert load_card(folder, 1)["status"] == "backfill_failed"
-    assert "backfill" not in load_card(folder, 1)
+    assert "已核对" in reply
+    saved = load_card(folder, 1)
+    assert saved["status"] == "draft"
+    assert saved["backfill"]["goal_outcome"] == "新正文结果"
+    assert saved["body_digest"] == digest((folder / saved["filename"]).read_text(encoding="utf-8"))
+    assert calls["count"] == 2
 
 
 def api_setup(client, monkeypatch):
@@ -192,7 +201,7 @@ def test_card_api_runs_in_background_and_exposes_validated_card(client, monkeypa
     assert response.status_code == 202
     assert wait_for_chat(client, token, novel_id, "chapters")["status"] == "done"
     info = client.get(base + "/chapters", headers=headers).json()
-    assert info["chapters"][0]["card"]["backfill"]["summary"] == result()["summary"]
+    assert info["chapters"][0]["card"]["backfill"]["goal_outcome"] == result()["goal_outcome"]
     studio = client.get(base + "/studio", headers=headers).json()
     assert studio["workbench"]["chapters"][0]["status"] == "draft"
     assert client.put(base + "/files/章节/第1章.card.json", headers=headers, json={"content": json.dumps(plan()), "summary": "绕过章节卡任务"}).status_code == 400
@@ -239,9 +248,10 @@ def test_card_api_reports_invalid_generation_without_writes(client, monkeypatch)
 
 def test_frontend_card_controls_and_safe_rendering():
     script = (Path(__file__).resolve().parents[1] / "src/novel_assistant/web/app.js").read_text(encoding="utf-8")
-    for text in ("startChapterCardTask", "chapterCardHtml", "bindChapterCards", "写前计划", "正文实际结果",
-                 "确认并开始写作", "回填实际结果 / 重试", "reader-generate-card", "card.revision"):
+    for text in ("startChapterCardTask", "chapterCardHtml", "bindChapterCards", "写前计划", "计划核对",
+                 "确认并开始写作", "重新核对", "reader-generate-card", "card.revision", "scheduleChapterRefresh"):
         assert text in script
+    assert "回填实际结果 / 重试" not in script
     assert "escapeHtml(card.title)" in script
 
 
