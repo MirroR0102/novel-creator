@@ -201,7 +201,7 @@ def test_autosave_keeps_conflict_detection(tmp_path: Path):
     assert path.read_text(encoding="utf-8") == "# 第1章\n\n别处改过。"
 
 
-def test_autosave_request_uses_quiet_backfill_and_manual_triggers_immediately(client, monkeypatch, data_dir: Path):
+def test_autosave_does_not_trigger_backfill_and_manual_save_does(client, monkeypatch, data_dir: Path):
     token = _login(client)
     novel = _create_novel(client, token)
     headers = auth_header(token)
@@ -224,9 +224,7 @@ def test_autosave_request_uses_quiet_backfill_and_manual_triggers_immediately(cl
         "base_mtime": item["mtime"], "base_content": "# 第1章 启程\n\n旧正文。", "autosave": True,
     })
     assert saved.status_code == 200
-    assert len(calls) == 1
-    assert calls[0]["quiet"] == chapter_backfill.AUTOSAVE_QUIET_SECONDS
-    assert calls[0]["mark_pending"] is False
+    assert calls == []
 
     updated = list_chapters(folder)["chapters"][0]
     manual = client.put(base + "/chapters/content", headers=headers, json={
@@ -234,19 +232,18 @@ def test_autosave_request_uses_quiet_backfill_and_manual_triggers_immediately(cl
         "base_mtime": updated["mtime"], "base_content": "# 第1章 启程\n\n自动保存的正文。",
     })
     assert manual.status_code == 200
-    assert len(calls) == 2
-    assert calls[1]["quiet"] == 0.0
-    assert calls[1]["mark_pending"] is True
+    assert len(calls) == 1
+    assert set(calls[0]) == {"session_factory", "fernet", "user_id"}
 
 
-def test_quiet_autosave_backfill_merges_rapid_saves_into_one_call(client, monkeypatch, data_dir: Path):
+def test_backfill_cooldown_merges_rapid_saves_into_one_call(client, monkeypatch, data_dir: Path):
     token = _login(client)
     novel = _create_novel(client, token)
     folder = _folder(data_dir, novel["id"])
     save_card(folder, _plan(1))
     write_shared_file(folder, "章节/第1章.md", "# 第1章 启程\n\n第一版。", "用户", "写入")
     monkeypatch.setattr(orchestrator, "ensure_llm_ready", lambda *args, **kwargs: None)
-    monkeypatch.setattr(chapter_backfill, "AUTOSAVE_QUIET_SECONDS", 0.4)
+    monkeypatch.setattr(chapter_backfill, "MIN_INTERVAL_SECONDS", 1.2)
     calls = {"count": 0, "prompts": []}
 
     def complete(*args, **kwargs):
@@ -258,28 +255,45 @@ def test_quiet_autosave_backfill_merges_rapid_saves_into_one_call(client, monkey
 
     monkeypatch.setattr(orchestrator, "complete_for_user", complete)
     state = client.app.state
+
+    def wait_for(text: str, timeout: float = 6.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            card = load_card(folder, 1)
+            if card and card.get("status") == "draft" and card.get("body_digest") == digest(text):
+                return card
+            time.sleep(0.02)
+        raise AssertionError("核对未在预期时间内完成")
+
     first = chapter_backfill.schedule(
         folder, "章节/第1章.md", session_factory=state.session_factory, fernet=state.fernet,
-        user_id="user", delay=0, quiet=0.4, mark_pending=False,
+        user_id="user", delay=0,
     )
     assert first is True
-    time.sleep(0.1)
+    wait_for("# 第1章 启程\n\n第一版。")
+    assert calls["count"] == 1
+    key = chapter_backfill._key(folder, 1)
+    deadline = time.time() + 2
+    started = None
+    while time.time() < deadline:
+        with chapter_backfill._jobs_lock:
+            started = chapter_backfill._last_run.get(key)
+        if started is not None:
+            break
+        time.sleep(0.01)
+    assert started is not None
+
     write_shared_file(folder, "章节/第1章.md", "# 第1章 启程\n\n第二版。", "用户", "写入")
     chapter_backfill.schedule(
         folder, "章节/第1章.md", session_factory=state.session_factory, fernet=state.fernet,
-        user_id="user", delay=0, quiet=0.4, mark_pending=False,
+        user_id="user", delay=0,
     )
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        card = load_card(folder, 1)
-        if card and card.get("status") == "draft" and card.get("backfill"):
-            break
-        time.sleep(0.02)
-    else:
-        raise AssertionError("静默期后未完成自动核对")
-    assert calls["count"] == 1
-    assert "第二版" in calls["prompts"][0]
-    assert card["body_digest"] == digest("# 第1章 启程\n\n第二版。")
+    time.sleep(0.3)
+    assert calls["count"] == 1, "核对间隔内不应再次调用模型"
+    wait_for("# 第1章 启程\n\n第二版。")
+    assert calls["count"] == 2
+    assert time.monotonic() - started >= 1.1
+    assert "第二版" in calls["prompts"][1]
 
 
 def test_frontend_writing_experience_and_styles():
@@ -299,4 +313,4 @@ def test_frontend_writing_experience_and_styles():
         assert text in css, text
     assert "flex-direction: row" not in css
     assert "window.confirm" not in script
-    assert "novel-assistant-v37" in worker
+    assert "novel-assistant-v38" in worker

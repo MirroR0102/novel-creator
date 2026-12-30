@@ -299,9 +299,9 @@ textarea { min-height: 160px; resize: vertical; line-height: 1.6; }
 .agent-item.active { background: var(--active); border-color: var(--active-border); color: var(--accent-deep); font-weight: 600; }
 .sub-list { display: none; padding: 4px 0 6px 10px; }
 .sub-list.open { display: flex; flex-direction: column; gap: 2px; }
-.agent-item { color: var(--ink-soft); font-size: 14px; padding: 8px 10px; }
+.agent-item { color: var(--ink-soft); font-size: 13px; padding: 7px 10px; }
 .agent-item.active { color: var(--accent-deep); }
-.group-label { padding: 7px 10px 3px; font-size: 11px; letter-spacing: 0.08em; color: var(--muted); font-weight: 600; }
+.group-label { padding: 10px 10px 4px; font-size: 14px; letter-spacing: 0.02em; color: var(--ink-soft); font-weight: 600; }
 .sidebar-foot { position: relative; border-top: 1px solid var(--divider); padding: 10px 12px 12px; flex: 0 0 auto; background: var(--sidebar); }
 .acct-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .acct-name { font-size: 13px; font-weight: 600; color: var(--ink-soft); padding: 0 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

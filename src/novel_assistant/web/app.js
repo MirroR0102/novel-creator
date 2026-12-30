@@ -2676,7 +2676,7 @@ function renderChapterEditor(body, info, path) {
         <textarea id="chapter-editor" spellcheck="false" placeholder="章节正文…"></textarea>
         <div class="chapter-editor-meta muted">
           <span id="editor-words"></span>
-          <span>正文会自动保存到 ${escapeHtml(chapter.name)}.md；保存后字数、进度与写作卡核对自动更新。</span>
+          <span>正文会自动保存到 ${escapeHtml(chapter.name)}.md；手动保存或完成编辑后更新字数、进度与写作卡核对。</span>
         </div>
         <div class="error" data-error></div>
       </div>

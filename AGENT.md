@@ -349,3 +349,11 @@
 - 章节列表与阅读页：右上角新增「新建章节」按钮（弹窗输入标题，创建后直接进入编辑）；阅读页新增「重命名」「删除」入口（删除确认说明会一并删除写作卡、历史版本保留）；章节卡显示状态用 `cardDisplayStatus(card, hasBody)`，有正文但卡片仍为待确认/计划时按初稿展示；`bindSelectionRewrite` 适配标题输入框，改稿选区按正文偏移映射，采纳后回写草稿与标题。
 - 样式：`app.css` 增加 `.chapter-title-input`、纸张底色类、工具栏与保存状态、排版面板、`body.focus-mode` 规则；`sw.js` 缓存 v36 → v37，11 个测试文件同步版本断言。
 - 测试：新增 `tests/test_part23_writing.py` 10 项（新建标题/改动记录/校验、复用待写卡片文件名、智能体运行中拒绝新建、重命名保留正文与历史并校验 mtime、删除同时移除卡片且保留历史、自动保存节流历史版本、自动保存保留冲突检测、自动保存走静默核对与手动立即触发、快速自动保存合并为一次核对、前端写作体验源码断言）；修正 `test_part8_theme_layout.py` 对顶栏按钮的旧断言；全套 pytest 370 passed；无头 Chrome 冒烟（新建第5章复用待写卡 → 改标题与正文 → 3 秒自动保存 → 排版 → 专注/Esc → Ctrl+S → 完成 → 重命名 → 删除 → 共享资料无 JSON）通过，截图在 `.workbuddy/shots/writing/`。
+
+## 2026-12-30 自动核对触发收紧 + 核对间隔 + 侧栏字号
+
+- 自动保存（`autosave=true`）不再触发写作卡核对，只写正文；核对只在手动保存、离开编辑器（前端 `flushChapterCheck` 补一次普通保存）、重命名、导入、恢复历史、智能体写入等明确动作时触发。`chapter_backfill.schedule` 去掉 `quiet` / `mark_pending` 参数与静默期逻辑，`novels._auto_backfill` 只保留一个入口。
+- 同一章两次核对之间新增最小间隔 `MIN_INTERVAL_SECONDS=60s`（按「小说+章节」记录最近一次真正调用模型的时间 `_last_run`，用 `time.monotonic()`）：间隔内的保存仍会标记待核对（`pending`），等间隔到期后用最新正文核对一次，不会丢核对也不会频繁调模型；未真正调用模型的跳过（无卡片、正文未变、未配置模型）不计入间隔。
+- 编辑器提示文案改为「手动保存或完成编辑后更新字数、进度与写作卡核对」。
+- 侧栏字号：分组标题「对话」「页面」（`.group-label`）11px → 14px、颜色改为 `--ink-soft`；子项（`.agent-item`，如主智能体、大纲等）14px → 13px、内边距略收紧。
+- 测试：`tests/test_part22_auto_backfill.py` 的 `_setup` 将 `MIN_INTERVAL_SECONDS` 设为 0.3 以隔离冷却；`tests/test_part23_writing.py` 改为断言「自动保存不触发核对、手动保存触发」与「间隔内不重复调用模型、到期后用最新正文核对」；`sw.js` 缓存 v37 → v38，11 个测试文件同步版本断言；全套 pytest 370 passed；无头 Chrome 确认侧栏分组 14px/600、子项 13px。

@@ -51,6 +51,7 @@ def _setup(client, monkeypatch, data_dir, *, with_card=True):
     monkeypatch.setattr(orchestrator, "ensure_llm_ready", lambda *args, **kwargs: None)
     monkeypatch.setattr(chapter_backfill, "DEBOUNCE_SECONDS", 0)
     monkeypatch.setattr(chapter_backfill, "RETRY_DELAY_SECONDS", 0)
+    monkeypatch.setattr(chapter_backfill, "MIN_INTERVAL_SECONDS", 0.3)
     if with_card:
         save_card(folder, _plan())
     write_shared_file(folder, "大纲.md", "测试大纲：林夏追查失踪者。", "用户", "写入大纲")
@@ -198,4 +199,4 @@ def test_frontend_only_shows_retry_after_failed_and_polls_status():
     assert "重新核对" in script
     assert "scheduleChapterRefresh" in script
     assert "正在自动核对正文" in script
-    assert "novel-assistant-v37" in (WEB / "sw.js").read_text(encoding="utf-8")
+    assert "novel-assistant-v38" in (WEB / "sw.js").read_text(encoding="utf-8")

@@ -20,13 +20,13 @@ logger = logging.getLogger(__name__)
 # 保存后稍等片刻再开始核对，把连续保存合并成一次；模型失败后的重试间隔。
 DEBOUNCE_SECONDS = 2.5
 RETRY_DELAY_SECONDS = 1.5
-# 编辑器自动保存触发的核对：等到连续这么多秒没有新保存才开始，避免边打字边调用模型。
-AUTOSAVE_QUIET_SECONDS = 20.0
+# 同一章两次核对之间的最小间隔：一段时间内不允许多次核对，期间的保存合并到下一次。
+MIN_INTERVAL_SECONDS = 60.0
 MAX_ATTEMPTS = MAX_BACKFILL_ATTEMPTS
 
 _jobs: dict[str, dict] = {}
-# 每个「小说+章节」最近一次安排核对的时间，用于自动保存的静默期判断。
-_last_scheduled: dict[str, float] = {}
+# 每个「小说+章节」最近一次真正调用模型核对的时间（monotonic），用于核对间隔限制。
+_last_run: dict[str, float] = {}
 _jobs_lock = threading.Lock()
 
 
@@ -87,15 +87,13 @@ def schedule(
     fernet,
     user_id: str,
     delay: float | None = None,
-    quiet: float = 0.0,
-    mark_pending: bool = True,
 ) -> bool:
     """正文保存后安排一次自动核对；没有写作卡、正文未变或已失败过则跳过。
 
     同一章的多次保存会合并：已有后台任务在跑或等待防抖时只标记 pending，
-    等当前任务结束后再针对最新正文核对一次。quiet > 0 时（编辑器自动保存），
-    要等连续 quiet 秒没有新保存才开始核对；mark_pending=False 时不提前把卡片
-    标成「核对中」，避免用户还在打字时界面就显示核对中。
+    等当前任务结束后再针对最新正文核对一次；两次核对之间至少间隔
+    MIN_INTERVAL_SECONDS，间隔内的保存不会立即再核对，而是等间隔结束后
+    用最新正文核对一次。
     """
     try:
         ensure_novel_alive(folder)
@@ -109,18 +107,15 @@ def schedule(
         if not _needs_backfill(card, body_digest):
             return False
         number = card["chapter"]
-        if mark_pending:
-            _mark_pending(folder, number)
+        _mark_pending(folder, number)
         key = _key(folder, number)
         wait = DEBOUNCE_SECONDS if delay is None else delay
         with _jobs_lock:
-            _last_scheduled[key] = time.time()
             job = _jobs.get(key)
             if job is not None:
                 job["pending"] = True
-                job["quiet"] = min(float(job.get("quiet") or 0.0), float(quiet))
                 return True
-            job = {"pending": False, "quiet": float(quiet)}
+            job = {"pending": False}
             _jobs[key] = job
         threading.Thread(
             target=_worker,
@@ -161,15 +156,14 @@ def schedule_stale(
     return scheduled
 
 
-def _wait_quiet(key: str, job: dict) -> None:
-    """自动保存触发的核对：等到连续 quiet 秒没有新的保存再继续。"""
+def _wait_cooldown(key: str) -> None:
+    """两次核对之间至少间隔 MIN_INTERVAL_SECONDS；间隔内的任务等到期后再核对。"""
     while True:
         with _jobs_lock:
-            quiet = float(job.get("quiet") or 0.0)
-            last = _last_scheduled.get(key, 0.0)
-        if quiet <= 0:
+            last = _last_run.get(key)
+        if last is None:
             return
-        remaining = last + quiet - time.time()
+        remaining = last + MIN_INTERVAL_SECONDS - time.monotonic()
         if remaining <= 0:
             return
         time.sleep(min(remaining, 0.25))
@@ -180,27 +174,31 @@ def _worker(key, job, folder, number, session_factory, fernet, user_id, delay) -
         if delay > 0:
             time.sleep(delay)
         while True:
-            _wait_quiet(key, job)
+            _wait_cooldown(key)
             with _jobs_lock:
                 job["pending"] = False
+            attempted = False
             try:
-                _run_once(folder, number, session_factory, fernet, user_id)
+                attempted = _run_once(folder, number, session_factory, fernet, user_id)
             except Exception:  # noqa: BLE001 自动任务失败不能影响服务
                 logger.warning("自动核对章节卡失败：第%s章", number, exc_info=True)
+            finally:
+                if attempted:
+                    with _jobs_lock:
+                        _last_run[key] = time.monotonic()
             with _jobs_lock:
                 if not job.get("pending"):
                     if _jobs.get(key) is job:
                         _jobs.pop(key, None)
-                    _last_scheduled.pop(key, None)
                     return
     finally:
         with _jobs_lock:
             if _jobs.get(key) is job and not job.get("pending"):
                 _jobs.pop(key, None)
-                _last_scheduled.pop(key, None)
 
 
-def _run_once(folder: Path, number: int, session_factory, fernet, user_id: str) -> None:
+def _run_once(folder: Path, number: int, session_factory, fernet, user_id: str) -> bool:
+    """执行一次核对；返回是否真正调用了模型核对（未调用时不计入核对间隔）。"""
     from novel_assistant import orchestrator
     from novel_assistant.llm_client import LlmError
     from novel_assistant.workspace import load_registry
@@ -208,19 +206,19 @@ def _run_once(folder: Path, number: int, session_factory, fernet, user_id: str) 
     try:
         ensure_novel_alive(folder)
     except WorkspaceError:
-        return
+        return False
     card = load_card(folder, number)
     if card is None:
-        return
+        return False
     body = folder / card["filename"]
     if not body.is_file():
-        return
+        return False
     try:
         body_digest = digest(body.read_text(encoding="utf-8"))
     except (OSError, UnicodeError):
-        return
+        return False
     if not _needs_backfill(card, body_digest):
-        return
+        return False
 
     db = session_factory()
     try:
@@ -228,7 +226,7 @@ def _run_once(folder: Path, number: int, session_factory, fernet, user_id: str) 
             orchestrator.ensure_llm_ready(db, fernet, user_id)
         except LlmError:
             _revert_pending(folder, number)
-            return
+            return False
         try:
             agent = orchestrator._find_agent(load_registry(folder), "chapters") or {}
         except (WorkspaceError, OSError):
@@ -252,7 +250,8 @@ def _run_once(folder: Path, number: int, session_factory, fernet, user_id: str) 
         except LlmError as exc:
             if exc.code in {"not_configured", "missing_settings"}:
                 _revert_pending(folder, number)
-            else:
-                logger.info("自动核对模型调用失败：第%s章 %s", number, exc.message)
+                return False
+            logger.info("自动核对模型调用失败：第%s章 %s", number, exc.message)
+        return True
     finally:
         db.close()
