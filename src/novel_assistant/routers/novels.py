@@ -343,10 +343,14 @@ def get_shared(
 ) -> dict:
     novel = _owned_novel(novel_id, current_user, db)
     try:
-        return read_for_agent(_folder(request, current_user, novel), reader)
+        shared = read_for_agent(_folder(request, current_user, novel), reader)
     except WorkspaceError as exc:
         _raise_workspace(exc)
-    raise HTTPException(status_code=500, detail="无法读取共享资料")
+    # 登记表.json、章节卡 .card.json 是给智能体用的内部结构，不在共享资料页展示。
+    files = {
+        path: content for path, content in shared["files"].items() if not path.lower().endswith(".json")
+    }
+    return {"reader": shared["reader"], "files": files, "changelog": shared["changelog"]}
 
 
 @router.get("/{novel_id}/studio")

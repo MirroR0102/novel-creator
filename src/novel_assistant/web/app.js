@@ -1721,21 +1721,47 @@ async function startChapterCardTask(number, action, revision = "") {
   ensurePolling();
 }
 
-function chapterCardHtml(card) {
-  const labels = { planned: "待确认", confirmed: "已确认，待写作", draft: "初稿（未审稿）",
-    backfill_pending: "正文已保存，待回填", backfill_failed: "回填失败，可重试", reviewed: "已审稿" };
+const CARD_STATUS_LABELS = {
+  planned: "待确认", confirmed: "待写", draft: "初稿（未审稿）",
+  backfill_pending: "待回填", backfill_failed: "回填失败", reviewed: "已审稿",
+};
+const CARD_PILL_STATUS = {
+  planned: "planned", confirmed: "planned", draft: "draft",
+  backfill_pending: "warn", backfill_failed: "warn", reviewed: "reviewed", written: "written",
+};
+
+function chapterStatusMeta(status) {
+  const pill = CARD_PILL_STATUS[status] || "planned";
+  return { pill, label: CARD_STATUS_LABELS[status] || CHAPTER_STATUS_LABELS[status] || status || "未写" };
+}
+
+function chapterCardHtml(card, options = {}) {
   const line = (label, value) => `<p><b>${label}：</b>${escapeHtml(Array.isArray(value) ? value.join("；") : String(value || "暂无"))}</p>`;
   const actual = card.backfill;
-  return `<section class="progress-card chapter-writing-card">
-    <h3>第${card.chapter}章写作卡 · ${escapeHtml(card.title)}</h3>
-    <p>${escapeHtml(labels[card.status] || card.status)}${card.stale ? " · 正文已变化，请重新回填" : ""}</p>
-    <h4>${card.plan_source === "retrospective" ? "已有正文后的对照计划" : "写前计划"}</h4>${line("目标字数", card.target_words)}${line("目标", card.goal)}${line("冲突", card.conflict)}
-    ${line("人物", card.characters)}${line("伏笔", card.foreshadowing)}${line("关键场景", card.scenes)}
-    <h4>正文实际结果</h4>${actual ? line("摘要", actual.summary) + line("冲突结果", actual.conflict_outcome)
-      + line("伏笔回收", actual.foreshadowing_outcome) + line("实际字数", actual.words) : '<p class="muted">尚未回填</p>'}
-    ${card.error ? `<p class="error">${escapeHtml(card.error)}</p>` : ""}
-    <button class="btn secondary" type="button" data-card-action="${escapeHtml(card.revision || "")}" data-card-number="${card.chapter}">操作章节卡</button>
-  </section>`;
+  const meta = chapterStatusMeta(card.status);
+  return `<details class="progress-card chapter-writing-card"${options.open ? " open" : ""}>
+    <summary class="chapter-card-summary">
+      <span class="chapter-card-title">第${card.chapter}章写作卡 · ${escapeHtml(card.title)}</span>
+      ${statusPill(meta.pill, meta.label)}
+      ${card.stale ? '<span class="chapter-card-stale">正文已变化，可重新回填</span>' : ""}
+    </summary>
+    <div class="chapter-card-body">
+      <div class="chapter-card-cols">
+        <div class="chapter-card-col">
+          <h4>${card.plan_source === "retrospective" ? "已有正文后的对照计划" : "写前计划"}</h4>
+          ${line("目标字数", card.target_words)}${line("目标", card.goal)}${line("冲突", card.conflict)}
+          ${line("人物", card.characters)}${line("伏笔", card.foreshadowing)}${line("关键场景", card.scenes)}
+        </div>
+        <div class="chapter-card-col">
+          <h4>正文实际结果</h4>
+          ${actual ? line("摘要", actual.summary) + line("冲突结果", actual.conflict_outcome)
+            + line("伏笔回收", actual.foreshadowing_outcome) + line("实际字数", actual.words) : '<p class="muted">尚未回填</p>'}
+        </div>
+      </div>
+      ${card.error ? `<p class="error">${escapeHtml(card.error)}</p>` : ""}
+      <button class="btn secondary" type="button" data-card-action="${escapeHtml(card.revision || "")}" data-card-number="${card.chapter}">操作章节卡</button>
+    </div>
+  </details>`;
 }
 
 function bindChapterCards(root, cards, chapters) {
@@ -1756,6 +1782,43 @@ function bindChapterCards(root, cards, chapters) {
   });
 }
 
+function chapterRows(info) {
+  const chapters = info.chapters || [];
+  const cards = info.cards || [];
+  const byPath = {};
+  cards.forEach((card) => { if (card.filename) byPath[card.filename] = card; });
+  const rows = chapters.map((chapter) => ({
+    number: chapter.number,
+    path: chapter.path,
+    title: chapter.title,
+    name: chapter.name,
+    words: chapter.words,
+    updated_at: chapter.updated_at,
+    hasFile: true,
+    card: chapter.card || byPath[chapter.path] || cards.find((card) => card.chapter === chapter.number) || null,
+  }));
+  const paths = new Set(chapters.map((chapter) => chapter.path));
+  cards.forEach((card) => {
+    if (card.filename && paths.has(card.filename)) return;
+    rows.push({
+      number: card.chapter,
+      path: card.filename,
+      title: `第${card.chapter}章 ${card.title}`,
+      name: `第${card.chapter}章`,
+      words: 0,
+      updated_at: "",
+      hasFile: false,
+      card,
+    });
+  });
+  rows.sort((a, b) => {
+    const na = typeof a.number === "number" ? a.number : Number.MAX_SAFE_INTEGER;
+    const nb = typeof b.number === "number" ? b.number : Number.MAX_SAFE_INTEGER;
+    return na - nb || String(a.title).localeCompare(String(b.title), "zh-CN");
+  });
+  return rows;
+}
+
 async function renderChapters(main) {
   const info = await api(`/api/novels/${state.novel.id}/chapters`, { headers: authHeaders() });
   if (!main.isConnected) return;
@@ -1772,7 +1835,14 @@ async function renderChapters(main) {
     }
     return;
   }
-  actions.innerHTML = `<button class="btn" id="continue-next" type="button">续写${escapeHtml(info.next_title)}</button><button class="btn secondary" id="generate-card" type="button">生成第${info.next_number}章写作卡</button>`;
+  const rows = chapterRows(info);
+  const plannedRows = rows.filter((row) => !row.hasFile).length;
+  const nextCard = (info.cards || []).find((card) => card.chapter === info.next_number);
+  if (nextCard) {
+    actions.innerHTML = `<button class="btn" id="open-next-card" type="button">查看第${info.next_number}章写作卡</button>`;
+  } else {
+    actions.innerHTML = `<button class="btn" id="continue-next" type="button">续写${escapeHtml(info.next_title)}</button><button class="btn secondary" id="generate-card" type="button">生成第${info.next_number}章写作卡</button>`;
+  }
   const target = info.target_words || 0;
   const percent = target > 0 ? Math.min(100, Math.round((info.total_words / target) * 100)) : 0;
   const progressText = target > 0
@@ -1799,30 +1869,36 @@ async function renderChapters(main) {
         </div>
       </section>
       <div class="list-title">
-        <span>章节 · 共 ${info.count} 章</span>
-        <span class="muted">由「分章节写作」智能体按大纲续写，写完后回到这里查看。</span>
+        <span>章节 · 共 ${rows.length} 章${plannedRows ? `（${plannedRows} 章待写）` : ""}</span>
+        <span class="muted">每章的计划、状态与正文都在同一条里，点击查看详情。</span>
       </div>
-      <section id="chapter-cards">${(info.cards || []).map(chapterCardHtml).join("")}</section>
       <div class="chapter-list" id="chapter-list"></div>
     </div>
   `;
   const list = body.querySelector("#chapter-list");
-  if (!info.chapters.length) {
+  if (!rows.length) {
     list.innerHTML = `<div class="empty chapter-empty">还没有章节。点击右上角「续写${escapeHtml(info.next_title)}」让写作智能体开始写第一章，或在对话里让主智能体安排分章节写作。</div>`;
   } else {
-    info.chapters.forEach((chapter) => {
+    rows.forEach((row) => {
+      const meta = row.hasFile
+        ? `${row.name} · ${formatNumber(row.words)} 字 · ${row.updated_at}`
+        : `待写 · 目标 ${formatNumber(row.card && row.card.target_words)} 字`;
+      const pill = chapterStatusMeta(row.card ? row.card.status : "written");
+      const goal = !row.hasFile && row.card && row.card.goal
+        ? `<span class="chapter-item-goal">${escapeHtml(row.card.goal)}</span>` : "";
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "chapter-item";
+      btn.className = `chapter-item${row.hasFile ? "" : " is-planned"}`;
       btn.innerHTML = `
         <span class="chapter-item-main">
-          <span class="chapter-item-title">${escapeHtml(chapter.title)}</span>
-          <span class="chapter-item-meta">${escapeHtml(chapter.name)} · ${formatNumber(chapter.words)} 字 · ${escapeHtml(chapter.updated_at)}</span>
+          <span class="chapter-item-title">${escapeHtml(row.title)}</span>
+          <span class="chapter-item-meta">${escapeHtml(meta)}</span>
+          ${goal}
         </span>
-        <span class="chapter-item-arrow">›</span>
+        <span class="chapter-item-side">${statusPill(pill.pill, pill.label)}<span class="chapter-item-arrow">›</span></span>
       `;
       btn.addEventListener("click", async () => {
-        state.chapterPath = chapter.path;
+        state.chapterPath = row.path;
         state.chapterHistoryOpen = false;
         state.chapterHistoryPreview = "";
         await renderShell();
@@ -1850,20 +1926,25 @@ async function renderChapters(main) {
       setError(err.message);
     }
   });
-  bindChapterCards(body, info.cards || [], info.chapters);
+  const openNext = actions.querySelector("#open-next-card");
+  if (openNext) {
+    openNext.addEventListener("click", async () => {
+      state.chapterPath = nextCard.filename;
+      state.chapterHistoryOpen = false;
+      state.chapterHistoryPreview = "";
+      await renderShell();
+    });
+  }
   const generateBtn = actions.querySelector("#generate-card");
-  generateBtn.addEventListener("click", async () => {
-    const existing = (info.cards || []).find((card) => card.chapter === info.next_number);
-    if (existing) {
-      body.querySelector("#chapter-cards").scrollIntoView({ behavior: "smooth" });
-      showToast("写作卡已存在，请查看并确认计划");
-      return;
-    }
-    generateBtn.disabled = true;
-    try { await startChapterCardTask(info.next_number, "generate"); }
-    catch (err) { generateBtn.disabled = false; setError(err.message); }
-  });
+  if (generateBtn) {
+    generateBtn.addEventListener("click", async () => {
+      generateBtn.disabled = true;
+      try { await startChapterCardTask(info.next_number, "generate"); }
+      catch (err) { generateBtn.disabled = false; setError(err.message); }
+    });
+  }
   const continueBtn = actions.querySelector("#continue-next");
+  if (!continueBtn) return;
   continueBtn.addEventListener("click", async () => {
     continueBtn.disabled = true;
     try {
@@ -1898,18 +1979,23 @@ async function renderChapters(main) {
 
 async function renderChapterReader(body, info, path) {
   const chapter = (info.chapters || []).find((item) => item.path === path);
+  const card = chapter && chapter.card
+    ? chapter.card
+    : (info.cards || []).find((item) => item.filename === path) || null;
+  const heading = chapter ? chapter.title : (card ? `第${card.chapter}章 ${card.title}` : "");
   body.innerHTML = `
     <div class="panel-page chapters-page reader-page">
       <div class="chapter-reader-head row">
         <button class="btn secondary" id="back-chapters" type="button">← 返回章节列表</button>
+        <span class="chapter-reader-title">${escapeHtml(heading)}</span>
         <div class="tool-right">
           <button class="btn ghost" id="download-chapter" type="button">下载本章</button>
           <button class="btn ghost" id="history-chapter" type="button" disabled>历史</button>
           <button class="btn" id="edit-chapter" type="button" disabled>编辑</button>
         </div>
       </div>
-      <div id="reader-card">${chapter && chapter.card ? chapterCardHtml(chapter.card) : ""}</div>
-      ${chapter && !chapter.card && chapter.number ? '<button class="btn secondary" id="reader-generate-card" type="button">为本章生成对照卡，再回填实际结果</button>' : ""}
+      <div id="reader-card">${card ? chapterCardHtml(card, { open: !chapter }) : ""}</div>
+      ${chapter && !card && chapter.number ? '<button class="btn secondary" id="reader-generate-card" type="button">为本章生成对照卡，再回填实际结果</button>' : ""}
       <article class="file-article md-body" id="chapter-reader">正在读取…</article>
     </div>
   `;
@@ -1923,18 +2009,21 @@ async function renderChapterReader(body, info, path) {
   const editBtn = body.querySelector("#edit-chapter");
   const historyBtn = body.querySelector("#history-chapter");
   const reader = body.querySelector("#chapter-reader");
-  if (!chapter) {
+  bindChapterCards(body, info.cards || [], info.chapters || []);
+  if (!chapter && !card) {
     reader.textContent = "章节不存在或已被删除。";
-    downloadBtn.disabled = true;
     return;
   }
-  bindChapterCards(body, info.cards || [], info.chapters || []);
   const readerGenerate = body.querySelector("#reader-generate-card");
   if (readerGenerate) readerGenerate.addEventListener("click", async () => {
     readerGenerate.disabled = true;
     try { await startChapterCardTask(chapter.number, "generate"); }
     catch (err) { readerGenerate.disabled = false; setError(err.message); }
   });
+  if (!chapter) {
+    reader.innerHTML = `<div class="empty chapter-empty">这一章还没有正文。确认写作卡后开始写作，写完后正文会显示在这里。</div>`;
+    return;
+  }
   downloadBtn.addEventListener("click", () => downloadChapter(chapter));
   historyBtn.disabled = false;
   historyBtn.addEventListener("click", async () => {
@@ -2840,9 +2929,12 @@ function openFileHistoryDialog(path) {
 
 
 const CHAPTER_STATUS_LABELS = {
-  planned: "待写",
+  planned: "待确认",
+  confirmed: "待写",
   drafting: "写作中",
-  draft: "草稿",
+  draft: "初稿",
+  backfill_pending: "待回填",
+  backfill_failed: "回填失败",
   reviewed: "已审",
   written: "已写",
 };
@@ -2970,8 +3062,7 @@ function paintWorkbench(body, data) {
     ? chapters
         .map((entry) => {
           const card = entry.card || {};
-          const status = entry.status || "written";
-          const statusLabel = CHAPTER_STATUS_LABELS[status] || status;
+          const statusMeta = chapterStatusMeta(entry.status || "written");
           const metaParts = [];
           if (entry.has_file) {
             metaParts.push(`${formatNumber(entry.words)} 字`);
@@ -2988,14 +3079,14 @@ function paintWorkbench(body, data) {
             if (titleText.startsWith(prefix)) titleText = titleText.slice(prefix.length);
           }
           return `
-            <button class="wb-chapter ${entry.has_file ? "" : "is-planned"}" type="button" data-wb-chapter="${escapeHtml(entry.path || "")}" data-has-file="${entry.has_file ? "1" : "0"}" title="${entry.has_file ? "打开章节" : "去章节页续写"}">
+            <button class="wb-chapter ${entry.has_file ? "" : "is-planned"}" type="button" data-wb-chapter="${escapeHtml(entry.path || "")}" data-has-file="${entry.has_file ? "1" : "0"}" title="${entry.has_file ? "打开章节" : "打开写作卡"}">
               <span class="wb-chapter-no">${escapeHtml(noText)}</span>
               <span class="wb-chapter-main">
                 <span class="wb-chapter-title">${escapeHtml(titleText)}</span>
                 <span class="wb-chapter-meta">${escapeHtml(metaParts.join(" · "))}</span>
                 ${goalHtml}
               </span>
-              ${statusPill(status, statusLabel)}
+              ${statusPill(statusMeta.pill, statusMeta.label)}
             </button>`;
         })
         .join("")
@@ -3061,7 +3152,6 @@ function paintWorkbench(body, data) {
         <section class="wb-section">
           <div class="section-head"><h3>章节看板</h3><span class="muted">已写 ${formatNumber(counts.chapter_count || 0)} 章 · 待写 ${formatNumber(counts.planned_count || 0)} 章</span></div>
           <div class="wb-chapter-list">${chapterHtml}</div>
-          <div class="wb-writing-cards">${chapters.filter((entry) => entry.card).map((entry) => chapterCardHtml(entry.card)).join("")}</div>
         </section>
         <aside class="wb-side">
           <section class="wb-section wb-side-card">
@@ -3080,7 +3170,6 @@ function paintWorkbench(body, data) {
     </div>
   `;
 
-  bindChapterCards(body, chapters.filter((entry) => entry.card).map((entry) => entry.card), chapters.filter((entry) => entry.has_file));
   body.querySelectorAll("[data-stage]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const stage = pipeline.find((item) => item.id === btn.dataset.stage);
@@ -3105,7 +3194,7 @@ function paintWorkbench(body, data) {
   });
   body.querySelectorAll("[data-wb-chapter]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      if (btn.dataset.hasFile === "1") {
+      if (btn.dataset.wbChapter) {
         await openChapterFromStudio(btn.dataset.wbChapter);
         return;
       }
