@@ -38,6 +38,22 @@ def _key(folder: Path, number: int) -> str:
     return f"{base}|{number}"
 
 
+def active_numbers(folder: Path) -> set[int]:
+    """当前进程里正在排队或核对中的章节号，供工作台点亮「章节计划」阶段。"""
+    try:
+        prefix = str(folder.resolve()) + "|"
+    except OSError:
+        prefix = str(folder) + "|"
+    with _jobs_lock:
+        keys = [key for key in _jobs if key.startswith(prefix)]
+    numbers: set[int] = set()
+    for key in keys:
+        tail = key[len(prefix):]
+        if tail.isdigit():
+            numbers.add(int(tail))
+    return numbers
+
+
 def _find_card(folder: Path, relative: str) -> dict | None:
     for card in load_cards(folder):
         if card.get("filename") == relative:

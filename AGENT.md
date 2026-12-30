@@ -364,3 +364,16 @@
 - 前端共享资料页：`SNAPSHOT_FILES`（大纲、世界观、人物设定）新增「编辑」按钮（`#edit-file`），进入页内编辑器（复用章节编辑器的 `.chapter-editor` 样式与字号/行距/底色偏好）：独立工具栏「完成 / 保存状态 / 字数 / 保存」、`#file-editor` 文本域、Ctrl/Cmd+S 保存、保存状态「有未保存修改 / 正在保存… / 已保存 / 保存失败」。保存调用 `PUT /files/{path}`，带 `base_mtime` 与摘要「手动编辑 {path}」，成功后写改动记录并让旧内容进入历史版本（复用既有 `/files/history`）；409 时保留草稿并提示文件已在别处更新。
 - 联动：点「完成」时若有未保存修改先保存，失败可确认放弃或继续编辑；切换文件、切换小说/智能体、打开设置、退出登录、删除小说前调用 `confirmDiscardFileEdit()` 提示放弃或继续；`beforeunload` 同时检查章节与共享资料未保存状态；编辑器沿用 `editor-prefs` 排版设置，修改保存后 `/shared`、设定中心过期标记与智能体上下文自动使用新内容。
 - 测试：新增 `tests/test_part24_shared_edit.py` 4 项（mtime 冲突 409 与不带 mtime 兼容、保存写历史版本与改动记录、改动记录拒绝覆盖且章节仍要求 mtime、前端编辑入口与缓存版本断言）；`sw.js` 缓存 v38 → v39，11 个测试文件同步；全套 pytest 374 passed；无头 Chrome 冒烟（编辑大纲 → 未保存提示 → 保存成功 → 完成回阅读 → 历史出现手动编辑版本 → 带未保存修改切换文件弹确认并放弃）通过，截图在 `.workbuddy/shots/shared_edit/`。
+
+## 2026-12-30 工作台流水线动态点亮
+
+- 后端 `studio.py`：`_pipeline` 增加 `activity` 参数，每个阶段新增 `running`（是否正在运行）与 `progress`（当前进度文案），原有 `status`（done/partial/empty）保持不变；`build_studio` 的 `workbench` 新增 `active`（是否有智能体或后台任务在跑）。
+  - 大纲/世界观/人物设定：对应智能体（outline/world/characters）状态为 running 时点亮。
+  - 章节计划：`chapters` 智能体进度含「写作卡/核对/计划」时点亮；或 `chapter_backfill.active_numbers(folder)` 有排队/核对中的章节时显示「正在核对第N章实际结果」。
+  - 正文：`chapters` 智能体在写正文/普通对话时点亮。
+  - 审稿：`review` 智能体运行时点亮（含编辑器选区改稿）。
+- `chapter_backfill.py` 新增 `active_numbers(folder) -> set[int]`，读取本进程 `_jobs` 中该小说正在排队或核对中的章节号，避免依赖卡片 `backfill_pending`（进程异常退出时可能残留）。
+- 前端 `paintWorkbench`：运行中的阶段卡片加 `running` 类与 `aria-busy`，显示「进行中」徽标、进度文案和「正在运行…」；区块副标题在活跃时显示「实时更新中」；重新渲染前记录并恢复 `#chat-body` 滚动位置。
+- 轮询：新增 `stopWorkbenchPolling` / `workbenchSignature` / `scheduleWorkbenchRefresh`，工作台页始终轮询（活跃 2.5s、空闲 6s，切换视图或 `resetAppState` 时停止）；数据签名不变不重绘，避免闪烁与焦点丢失。
+- 样式：`app.css` 新增 `.pipeline-card.running`、`.pipeline-live`、`.pipeline-progress`、`@keyframes pipeline-pulse` 与 reduced-motion 降级；`sw.js` 缓存 v39 → v40（12 个测试文件同步版本断言）。
+- 测试：新增 `tests/test_part25_workbench.py` 4 项（智能体状态点亮阶段与进度、章节计划/正文区分、后台自动核对点亮章节计划、空闲状态保持、前端轮询与样式断言）；全套 pytest 378 passed；无头 Chrome 冒烟确认大纲运行中卡片点亮、进度与动画生效、结束后恢复（截图 `.workbuddy/shots/workbench/`）。

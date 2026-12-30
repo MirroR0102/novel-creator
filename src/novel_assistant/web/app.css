@@ -716,6 +716,17 @@ body.focus-mode .rewrite-panel { display: none; }
 .pipeline-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--line-strong); flex: 0 0 auto; }
 .pipeline-card.done .pipeline-dot { background: var(--accent); }
 .pipeline-card.partial .pipeline-dot { background: var(--accent); opacity: 0.45; }
+.pipeline-card.running { border-color: var(--active-border); background: var(--accent-soft); }
+.pipeline-card.running .pipeline-dot { background: var(--accent); animation: pipeline-pulse 1.3s ease-in-out infinite; }
+.pipeline-live { padding: 1px 6px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); font-family: var(--sans); font-size: 10px; font-weight: 600; line-height: 1.5; }
+.pipeline-progress { font-size: 12px; line-height: 1.5; font-weight: 600; color: var(--accent-deep); overflow-wrap: anywhere; }
+@keyframes pipeline-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 var(--focus-ring); opacity: 1; }
+  50% { box-shadow: 0 0 0 4px var(--focus-ring); opacity: 0.55; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pipeline-card.running .pipeline-dot { animation: none; }
+}
 .pipeline-summary { font-size: 12px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
 .pipeline-action { margin-top: 2px; font-size: 12px; font-weight: 600; color: var(--accent); }
 .wb-cols { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 18px; align-items: start; }

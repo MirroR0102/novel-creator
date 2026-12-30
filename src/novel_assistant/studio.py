@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from novel_assistant.chapter_backfill import active_numbers
 from novel_assistant.chapter_history import count_words
 from novel_assistant.chapters import CHAPTER_DIR, TOC_NAME, list_chapters
 from novel_assistant.conversations import load_status
@@ -193,7 +194,51 @@ def _running_activity(folder: Path) -> list[dict]:
     return activity
 
 
-def _pipeline(folder: Path, cards: list[dict], chapter_entries: list[dict], review_summary: dict, review_available: bool) -> list[dict]:
+def _agent_progress(activity: list[dict], agent_id: str) -> str | None:
+    for item in activity or []:
+        if item.get("agent_id") == agent_id:
+            return str(item.get("progress") or "")
+    return None
+
+
+def _plan_progress(activity: list[dict], backfilling: list[int]) -> str:
+    """「章节计划」阶段是否在进行：写作卡生成/确认/核对，或后台自动核对。"""
+    agent = _agent_progress(activity, "chapters")
+    if agent is not None and any(word in agent for word in ("写作卡", "核对", "计划")):
+        return agent
+    if backfilling:
+        shown = "、".join(str(number) for number in backfilling[:3])
+        more = " 等" if len(backfilling) > 3 else ""
+        return f"正在核对第{shown}章实际结果{more}"
+    return ""
+
+
+def _stage_progress(stage: dict, progress: str) -> dict:
+    stage["running"] = bool(progress)
+    stage["progress"] = progress or ""
+    return stage
+
+
+def _pipeline(
+    folder: Path,
+    cards: list[dict],
+    chapter_entries: list[dict],
+    review_summary: dict,
+    review_available: bool,
+    activity: list[dict] | None = None,
+) -> list[dict]:
+    activity = activity or []
+    try:
+        backfilling = sorted(active_numbers(folder))
+    except Exception:  # noqa: BLE001 读取后台任务状态失败不影响工作台
+        backfilling = []
+    plan_progress = _plan_progress(activity, backfilling)
+    chapter_agent = _agent_progress(activity, "chapters")
+    plan_agent_running = chapter_agent is not None and any(
+        word in chapter_agent for word in ("写作卡", "核对", "计划")
+    )
+    chapters_progress = chapter_agent if (chapter_agent is not None and not plan_agent_running) else ""
+
     stages: list[dict] = []
     for stage_id, filename, title in PIPELINE_FILES:
         try:
@@ -203,14 +248,17 @@ def _pipeline(folder: Path, cards: list[dict], chapter_entries: list[dict], revi
         written = bool(content.strip()) and "尚未撰写" not in content
         words = count_words(content) if content else 0
         stages.append(
-            {
-                "id": stage_id,
-                "title": title,
-                "status": "done" if written else "empty",
-                "summary": f"已撰写 · {words} 字" if written else "尚未撰写",
-                "action": "file",
-                "target": filename,
-            }
+            _stage_progress(
+                {
+                    "id": stage_id,
+                    "title": title,
+                    "status": "done" if written else "empty",
+                    "summary": f"已撰写 · {words} 字" if written else "尚未撰写",
+                    "action": "file",
+                    "target": filename,
+                },
+                _agent_progress(activity, stage_id) or "",
+            )
         )
 
     planned_entries = [entry for entry in chapter_entries if not entry["has_file"]]
@@ -219,86 +267,108 @@ def _pipeline(folder: Path, cards: list[dict], chapter_entries: list[dict], revi
         if planned_entries:
             summary += f"（{len(planned_entries)} 章待写）"
         stages.append(
-            {
-                "id": "chapter_plan",
-                "title": "章节计划",
-                "status": "done",
-                "summary": summary,
-                "action": "chapters",
-                "target": "",
-            }
+            _stage_progress(
+                {
+                    "id": "chapter_plan",
+                    "title": "章节计划",
+                    "status": "done",
+                    "summary": summary,
+                    "action": "chapters",
+                    "target": "",
+                },
+                plan_progress,
+            )
         )
     else:
         stages.append(
-            {
-                "id": "chapter_plan",
-                "title": "章节计划",
-                "status": "empty",
-                "summary": "还没有章节写作卡",
-                "action": "chapters",
-                "target": "",
-            }
+            _stage_progress(
+                {
+                    "id": "chapter_plan",
+                    "title": "章节计划",
+                    "status": "empty",
+                    "summary": "还没有章节写作卡",
+                    "action": "chapters",
+                    "target": "",
+                },
+                plan_progress,
+            )
         )
 
     written_entries = [entry for entry in chapter_entries if entry["has_file"]]
     words_total = sum(int(entry.get("words") or 0) for entry in written_entries)
     if written_entries:
         stages.append(
-            {
-                "id": "chapters",
-                "title": "正文",
-                "status": "done",
-                "summary": f"{len(written_entries)} 章 · {words_total} 字",
-                "action": "chapters",
-                "target": "",
-            }
+            _stage_progress(
+                {
+                    "id": "chapters",
+                    "title": "正文",
+                    "status": "done",
+                    "summary": f"{len(written_entries)} 章 · {words_total} 字",
+                    "action": "chapters",
+                    "target": "",
+                },
+                chapters_progress,
+            )
         )
     elif planned_entries:
         stages.append(
-            {
-                "id": "chapters",
-                "title": "正文",
-                "status": "partial",
-                "summary": f"{len(planned_entries)} 章已有计划，尚未开始写作",
-                "action": "chapters",
-                "target": "",
-            }
+            _stage_progress(
+                {
+                    "id": "chapters",
+                    "title": "正文",
+                    "status": "partial",
+                    "summary": f"{len(planned_entries)} 章已有计划，尚未开始写作",
+                    "action": "chapters",
+                    "target": "",
+                },
+                chapters_progress,
+            )
         )
     else:
         stages.append(
-            {
-                "id": "chapters",
-                "title": "正文",
-                "status": "empty",
-                "summary": "还没有章节正文",
-                "action": "chapters",
-                "target": "",
-            }
+            _stage_progress(
+                {
+                    "id": "chapters",
+                    "title": "正文",
+                    "status": "empty",
+                    "summary": "还没有章节正文",
+                    "action": "chapters",
+                    "target": "",
+                },
+                chapters_progress,
+            )
         )
 
+    review_progress = _agent_progress(activity, "review") or ""
     if review_available:
         open_count = int(review_summary.get("open") or 0)
         total = int(review_summary.get("total") or 0)
         stages.append(
-            {
-                "id": "review",
-                "title": "审稿",
-                "status": "done",
-                "summary": f"{total} 条问题 · {open_count} 条待处理" if total else "审稿完成，没有问题",
-                "action": "review",
-                "target": "",
-            }
+            _stage_progress(
+                {
+                    "id": "review",
+                    "title": "审稿",
+                    "status": "done",
+                    "summary": f"{total} 条问题 · {open_count} 条待处理" if total else "审稿完成，没有问题",
+                    "action": "review",
+                    "target": "",
+                },
+                review_progress,
+            )
         )
     else:
         stages.append(
-            {
-                "id": "review",
-                "title": "审稿",
-                "status": "empty",
-                "summary": "还没有审稿报告",
-                "action": "review",
-                "target": "",
-            }
+            _stage_progress(
+                {
+                    "id": "review",
+                    "title": "审稿",
+                    "status": "empty",
+                    "summary": "还没有审稿报告",
+                    "action": "review",
+                    "target": "",
+                },
+                review_progress,
+            )
         )
     return stages
 
@@ -464,7 +534,8 @@ def build_studio(folder: Path) -> dict:
     timeline = _timeline_section(folder)
     foreshadowing = _foreshadowing_section(folder)
     review = _review_section(folder)
-    pipeline = _pipeline(folder, cards, chapter_entries, review["summary"], review["available"])
+    activity = _running_activity(folder)
+    pipeline = _pipeline(folder, cards, chapter_entries, review["summary"], review["available"], activity)
 
     planned_entries = [entry for entry in chapter_entries if not entry["has_file"]]
     foreshadow_items = foreshadowing["items"]
@@ -488,7 +559,8 @@ def build_studio(folder: Path) -> dict:
         "pipeline": pipeline,
         "chapters": chapter_entries,
         "recent_changes": _recent_changes(folder),
-        "activity": _running_activity(folder),
+        "activity": activity,
+        "active": bool(activity) or any(stage.get("running") for stage in pipeline),
     }
     return {
         "workbench": workbench,

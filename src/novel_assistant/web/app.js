@@ -36,6 +36,8 @@ const state = {
   viewWatchTimer: null,
   viewWatchSignature: "",
   chapterPollTimer: null,
+  workbenchPollTimer: null,
+  workbenchSig: "",
 };
 
 const THEME_KEY = "theme";
@@ -396,6 +398,11 @@ function resetAppState() {
     clearTimeout(state.chapterPollTimer);
     state.chapterPollTimer = null;
   }
+  if (state.workbenchPollTimer) {
+    clearTimeout(state.workbenchPollTimer);
+    state.workbenchPollTimer = null;
+  }
+  state.workbenchSig = "";
   state.novels = [];
   state.registries = {};
   state.expandedId = "";
@@ -462,6 +469,7 @@ async function selectNovel(novelId, agentId = "main", rerender = true) {
 }
 
 async function renderShell() {
+  stopWorkbenchPolling();
   const app = document.getElementById("app");
   app.innerHTML = "";
   const showFiles = state.view === "files" && Boolean(state.novel);
@@ -3771,6 +3779,46 @@ async function goToMainChat() {
   await renderShell();
 }
 
+function stopWorkbenchPolling() {
+  if (state.workbenchPollTimer) {
+    clearTimeout(state.workbenchPollTimer);
+    state.workbenchPollTimer = null;
+  }
+}
+
+function workbenchSignature(data) {
+  const wb = (data && data.workbench) || {};
+  const pipeline = (wb.pipeline || []).map((stage) => [stage.id, stage.status, stage.running ? 1 : 0, stage.progress || "", stage.summary || ""]);
+  const activity = (wb.activity || []).map((item) => [item.agent_id, item.progress || ""]);
+  const chapters = (wb.chapters || []).map((entry) => [entry.path || entry.number, entry.status, entry.has_file ? 1 : 0, entry.words || 0]);
+  const first = (wb.recent_changes || [])[0] || {};
+  return JSON.stringify({ pipeline, activity, chapters, counts: wb.counts || {}, change: [first.time || "", first.summary || ""] });
+}
+
+function scheduleWorkbenchRefresh(active) {
+  stopWorkbenchPolling();
+  const novelId = state.novel && state.novel.id;
+  if (!novelId || state.view !== "workbench") return;
+  // 有任务在跑时快速刷新；空闲时慢速轮询，也能发现后台自动核对或其它窗口启动的任务。
+  const delay = active ? 2500 : 6000;
+  state.workbenchPollTimer = setTimeout(async () => {
+    state.workbenchPollTimer = null;
+    if (!state.novel || state.novel.id !== novelId || state.view !== "workbench") return;
+    let fresh;
+    try {
+      fresh = await api(`/api/novels/${novelId}/studio`, { headers: authHeaders() });
+    } catch {
+      if (state.novel && state.novel.id === novelId && state.view === "workbench") scheduleWorkbenchRefresh(true);
+      return;
+    }
+    if (!state.novel || state.novel.id !== novelId || state.view !== "workbench") return;
+    const body = document.querySelector("#chat-body");
+    if (!body) return;
+    if (workbenchSignature(fresh) !== state.workbenchSig) paintWorkbench(body, fresh);
+    else scheduleWorkbenchRefresh(Boolean((fresh.workbench || {}).active));
+  }, delay);
+}
+
 async function renderWorkbench(body) {
   if (!state.novel) return;
   const novelId = state.novel.id;
@@ -3810,15 +3858,22 @@ function paintWorkbench(body, data) {
 
   const pipelineHtml = pipeline
     .map((stage) => {
+      const running = Boolean(stage.running);
       const actionText = stage.status === "done" ? "查看" : stage.id === "review" ? "查看清单" : "去处理";
+      const liveHtml = running ? '<span class="pipeline-live">进行中</span>' : "";
+      const progressHtml = running
+        ? `<span class="pipeline-progress">${escapeHtml(stage.progress || "正在进行…")}</span>`
+        : "";
       return `
-        <button class="pipeline-card ${escapeHtml(stage.status || "")}" type="button" data-stage="${escapeHtml(stage.id)}">
-          <span class="pipeline-title"><span class="pipeline-dot"></span>${escapeHtml(stage.title)}</span>
+        <button class="pipeline-card ${escapeHtml(stage.status || "")}${running ? " running" : ""}" type="button" data-stage="${escapeHtml(stage.id)}"${running ? ' aria-busy="true"' : ""}>
+          <span class="pipeline-title"><span class="pipeline-dot"></span>${escapeHtml(stage.title)}${liveHtml}</span>
           <span class="pipeline-summary">${escapeHtml(stage.summary || "")}</span>
-          <span class="pipeline-action">${actionText} →</span>
+          ${progressHtml}
+          <span class="pipeline-action">${running ? "正在运行…" : `${actionText} →`}</span>
         </button>`;
     })
     .join("");
+  const workbenchActive = Boolean(wb.active) || activity.length > 0 || pipeline.some((stage) => Boolean(stage.running));
 
   const chapterHtml = chapters.length
     ? chapters
@@ -3885,6 +3940,7 @@ function paintWorkbench(body, data) {
         .join("")}</ol>`
     : `<div class="muted wb-empty-line">还没有改动记录。</div>`;
 
+  const scrollTop = body.scrollTop;
   body.innerHTML = `
     <div class="panel-page wb-page">
       <section class="progress-card wb-hero">
@@ -3906,7 +3962,7 @@ function paintWorkbench(body, data) {
       </section>
 
       <section class="wb-section">
-        <div class="section-head"><h3>创作流水线</h3><span class="muted">从设定到审稿</span></div>
+        <div class="section-head"><h3>创作流水线</h3><span class="muted">${workbenchActive ? "实时更新中" : "从设定到审稿"}</span></div>
         <div class="pipeline-grid">${pipelineHtml}</div>
       </section>
 
@@ -3983,6 +4039,9 @@ function paintWorkbench(body, data) {
       await renderShell();
     });
   }
+  body.scrollTop = scrollTop;
+  state.workbenchSig = workbenchSignature(data);
+  scheduleWorkbenchRefresh(workbenchActive);
 }
 
 async function renderStudio(body) {
