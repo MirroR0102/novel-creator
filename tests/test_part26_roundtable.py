@@ -1,4 +1,5 @@
 import json
+import threading
 import time
 from pathlib import Path
 
@@ -214,6 +215,200 @@ def test_roundtable_stale_session_is_reconciled_and_workbench_shows_activity(cli
     assert all(item["agent_id"] != "roundtable" for item in build_studio(folder)["workbench"]["activity"])
 
 
+def test_roundtable_interjection_reaches_next_speaker_and_summary(client, monkeypatch, data_dir: Path):
+    token = _login(client)
+    novel = _create_novel(client, token)
+    headers = auth_header(token)
+    base = f"/api/novels/{novel['id']}"
+    folder = _folder(data_dir, novel["id"])
+    calls = []
+    first_started = threading.Event()
+
+    def complete(db, fernet, user_id, messages, **kwargs):
+        calls.append(messages)
+        if "圆桌会议主持人" in messages[0]["content"]:
+            return json.dumps(
+                {
+                    "conclusion": "按用户要求只讨论支线。",
+                    "consensus": ["不动主线"],
+                    "disagreements": [],
+                    "actions": ["补充支线伏笔"],
+                },
+                ensure_ascii=False,
+            )
+        if len(calls) == 1:
+            first_started.set()
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                session = roundtable.load_sessions(folder)[0]
+                if session.get("interjections"):
+                    break
+                time.sleep(0.02)
+            return "发言1：先看整体。"
+        return f"发言{len(calls)}：收到插话，只谈支线。"
+
+    _patch_llm(monkeypatch, complete)
+    started = client.post(
+        base + "/roundtable",
+        headers=headers,
+        json={"topic": "第三卷节奏", "agents": ["outline", "characters"], "rounds": 1},
+    )
+    assert started.status_code == 202
+    session_id = started.json()["session_id"]
+    assert first_started.wait(5)
+
+    assert (
+        client.post(base + "/roundtable/interject", headers=headers, json={"session_id": session_id, "text": "  "}).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            base + "/roundtable/interject", headers=headers, json={"session_id": session_id, "text": "长" * 301}
+        ).status_code
+        == 422
+    )
+    posted = client.post(
+        base + "/roundtable/interject",
+        headers=headers,
+        json={"session_id": session_id, "text": "先只讨论第三卷支线，不要动主线。"},
+    )
+    assert posted.status_code == 200
+    assert posted.json()["interjection"]["text"] == "先只讨论第三卷支线，不要动主线。"
+    assert posted.json()["interjection"]["after"] == 0
+
+    state = _wait_state(client, headers, base, lambda data: not data["running"] and data["session"]["id"] == session_id)
+    session = state["session"]
+    assert session["status"] == "done"
+    assert len(session["interjections"]) == 1
+    assert len(calls) == 3
+    assert "用户插话" in calls[1][1]["content"]
+    assert "先只讨论第三卷支线，不要动主线。" in calls[1][1]["content"]
+    assert "用户插话" in calls[2][1]["content"]
+    assert "先只讨论第三卷支线，不要动主线。" in calls[2][1]["content"]
+
+    late = client.post(
+        base + "/roundtable/interject", headers=headers, json={"session_id": session_id, "text": "结束后再补一句"}
+    )
+    assert late.status_code == 400
+    assert "结束" in late.json()["detail"]
+
+
+def test_roundtable_interjection_limit_and_unknown_session(client, data_dir: Path):
+    token = _login(client)
+    novel = _create_novel(client, token)
+    headers = auth_header(token)
+    base = f"/api/novels/{novel['id']}"
+    folder = _folder(data_dir, novel["id"])
+    (folder / "圆桌").mkdir(parents=True, exist_ok=True)
+    (folder / "圆桌" / "会议.json").write_text(
+        json.dumps(
+            {
+                "sessions": [
+                    {
+                        "id": "rt-live",
+                        "topic": "限制测试",
+                        "created_at": "2026-12-30 10:00:00",
+                        "rounds": 1,
+                        "participants": [{"id": "outline", "name": "大纲"}, {"id": "world", "name": "世界观"}],
+                        "status": "running",
+                        "progress": "第1轮 · 大纲 发言中",
+                        "error": "",
+                        "statements": [],
+                        "summary": None,
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    for index in range(roundtable.MAX_INTERJECTIONS):
+        res = client.post(
+            base + "/roundtable/interject", headers=headers, json={"session_id": "rt-live", "text": f"第{index + 1}句"}
+        )
+        assert res.status_code == 200
+    over = client.post(base + "/roundtable/interject", headers=headers, json={"session_id": "rt-live", "text": "多一句"})
+    assert over.status_code == 400
+    assert "最多" in over.json()["detail"]
+    missing = client.post(base + "/roundtable/interject", headers=headers, json={"session_id": "rt-nope", "text": "在吗"})
+    assert missing.status_code == 400
+
+
+def test_roundtable_adopt_writes_decision_to_changelog_once(client, monkeypatch, data_dir: Path):
+    token = _login(client)
+    novel = _create_novel(client, token)
+    headers = auth_header(token)
+    base = f"/api/novels/{novel['id']}"
+    folder = _folder(data_dir, novel["id"])
+
+    def complete(db, fernet, user_id, messages, **kwargs):
+        if "圆桌会议主持人" in messages[0]["content"]:
+            return json.dumps(
+                {
+                    "conclusion": "第三卷先写支线。",
+                    "consensus": ["支线优先"],
+                    "disagreements": ["主线节奏"],
+                    "actions": ["第8章补支线伏笔", "删掉重复场景"],
+                },
+                ensure_ascii=False,
+            )
+        return "发言：建议先写支线。"
+
+    _patch_llm(monkeypatch, complete)
+    started = client.post(
+        base + "/roundtable", headers=headers, json={"topic": "第三卷顺序", "agents": ["outline", "world"], "rounds": 1}
+    )
+    assert started.status_code == 202
+    session_id = started.json()["session_id"]
+    _wait_state(client, headers, base, lambda data: not data["running"] and data["session"]["id"] == session_id)
+
+    adopted = client.post(base + "/roundtable/adopt", headers=headers, json={"session_id": session_id})
+    assert adopted.status_code == 200
+    body = adopted.json()
+    assert body["adopted"] is True
+    assert body["already"] is False
+    assert "第三卷先写支线。" in body["decision"]
+    assert body["session"]["adopted_at"]
+    changelog = client.get(base + "/files/改动记录.md", headers=headers).json()["content"]
+    assert "采纳圆桌会议决议：第三卷顺序" in changelog
+    assert "结论：第三卷先写支线。" in changelog
+    assert "第8章补支线伏笔" in changelog
+
+    again = client.post(base + "/roundtable/adopt", headers=headers, json={"session_id": session_id})
+    assert again.status_code == 200
+    assert again.json()["adopted"] is False
+    assert again.json()["already"] is True
+    changelog_after = client.get(base + "/files/改动记录.md", headers=headers).json()["content"]
+    assert changelog_after.count("采纳圆桌会议决议") == 1
+
+    state = client.get(base + "/roundtable", headers=headers).json()
+    assert state["session"]["adopted_at"]
+    assert "第三卷先写支线" in state["session"]["decision"]
+
+    # 未完成或已停止的会议不能采纳
+    path = folder / "圆桌" / "会议.json"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["sessions"].append(
+        {
+            "id": "rt-cancelled",
+            "topic": "没开完",
+            "created_at": "2026-12-30 10:00:00",
+            "rounds": 1,
+            "participants": [{"id": "outline", "name": "大纲"}],
+            "status": "cancelled",
+            "progress": "",
+            "error": "会议已被停止。",
+            "statements": [],
+            "summary": None,
+        }
+    )
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    refused = client.post(base + "/roundtable/adopt", headers=headers, json={"session_id": "rt-cancelled"})
+    assert refused.status_code == 400
+    assert "没有完成" in refused.json()["detail"]
+    assert client.post(base + "/roundtable/adopt", headers=headers, json={"session_id": "rt-nope"}).status_code == 400
+
+
 def test_frontend_roundtable_page_and_styles():
     script = (WEB / "app.js").read_text(encoding="utf-8")
     for needle in (
@@ -233,6 +428,16 @@ def test_frontend_roundtable_page_and_styles():
         "data-rt-body",
         "会议纪要",
         "rt-stop",
+        "/roundtable/interject",
+        "/roundtable/adopt",
+        "rt-interject-input",
+        "rt-interject-send",
+        "rt-interjection",
+        "rt-adopt",
+        "rt-to-main",
+        "rt-summary-actions",
+        "function roundtableHandoffMessage",
+        "【圆桌会议纪要】",
     ):
         assert needle in script
     css = (WEB / "app.css").read_text(encoding="utf-8")
@@ -247,8 +452,11 @@ def test_frontend_roundtable_page_and_styles():
         ".rt-summary",
         ".rt-summary-grid",
         ".rt-session",
+        ".rt-interject",
+        ".rt-interjection",
+        ".rt-summary-actions",
     ):
         assert needle in css
     assert "flex-direction: row" not in css
     worker = (WEB / "sw.js").read_text(encoding="utf-8")
-    assert "novel-assistant-v41" in worker
+    assert "novel-assistant-v42" in worker

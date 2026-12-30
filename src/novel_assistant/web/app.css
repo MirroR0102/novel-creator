@@ -884,3 +884,9 @@ body.focus-mode .rewrite-panel { display: none; }
 @media (max-width: 760px) {
   .rt-summary-grid { grid-template-columns: 1fr; }
 }
+
+.rt-interject { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rt-interject input { flex: 1 1 240px; min-width: 0; padding: 8px 11px; border: 1px solid var(--line-strong); border-radius: 9px; background: var(--bg); color: var(--ink); font-size: 13px; }
+.rt-interjection { border-style: dashed; border-color: var(--active-border); background: var(--accent-soft); }
+.rt-summary-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rt-adopted { font-size: 12px; }

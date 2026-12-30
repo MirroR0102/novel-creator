@@ -39,6 +39,11 @@ MAX_STATEMENT_CHARS = 4000
 CONTEXT_MAX_CHARS = 12000
 TRANSCRIPT_MAX_CHARS = 8000
 SUMMARY_TRANSCRIPT_CHARS = 12000
+# 会议进行中允许用户插话：每次一句、整场最多 5 次，从下一位发言者开始生效。
+MAX_INTERJECTIONS = 5
+MAX_INTERJECTION_CHARS = 300
+# 采纳为决议时写入改动记录的文字上限，避免把整份纪要塞进上下文。
+MAX_DECISION_CHARS = 800
 
 _sessions_lock = threading.Lock()
 
@@ -160,6 +165,8 @@ def get_state(folder: Path) -> dict:
             "max_rounds": MAX_ROUNDS,
             "min_participants": MIN_PARTICIPANTS,
             "max_participants": MAX_PARTICIPANTS,
+            "max_interjections": MAX_INTERJECTIONS,
+            "max_interjection_chars": MAX_INTERJECTION_CHARS,
         },
     }
 
@@ -205,7 +212,10 @@ def start_session(
             "progress": "正在准备会议…",
             "error": "",
             "statements": [],
+            "interjections": [],
             "summary": None,
+            "adopted_at": "",
+            "decision": "",
         }
         sessions = load_sessions(folder)
         sessions.insert(0, session)
@@ -236,6 +246,73 @@ def stop_session(folder: Path) -> bool:
         return False
     save_status(folder, STATUS_AGENT_ID, status="running", progress="正在停止…", turn_id=turn_id)
     return True
+
+
+def add_interjection(folder: Path, session_id: str, text: str) -> dict:
+    """会议进行中插话：记在会议里，从下一位发言者开始生效。"""
+    ensure_novel_alive(folder)
+    cleaned = " ".join(str(text or "").split())
+    if not cleaned:
+        raise WorkspaceError("请先写下要插的话")
+    if len(cleaned) > MAX_INTERJECTION_CHARS:
+        raise WorkspaceError(f"插话最多 {MAX_INTERJECTION_CHARS} 个字")
+    with _sessions_lock:
+        sessions = load_sessions(folder)
+        target = next((item for item in sessions if item.get("id") == session_id), None)
+        if target is None:
+            raise WorkspaceError("没有找到这场会议")
+        if target.get("status") != "running":
+            raise WorkspaceError("会议已结束，不能再插话")
+        items = target.get("interjections")
+        if not isinstance(items, list):
+            items = []
+        if len(items) >= MAX_INTERJECTIONS:
+            raise WorkspaceError(f"一场会议最多插话 {MAX_INTERJECTIONS} 次")
+        item = {
+            "id": f"ij-{len(items) + 1}",
+            "text": cleaned,
+            "at": _now(),
+            "after": len(target.get("statements") or []),
+        }
+        items.append(item)
+        target["interjections"] = items
+        _save_sessions(folder, sessions)
+        return dict(item)
+
+
+def _decision_text(session: dict) -> str:
+    summary = session.get("summary") or {}
+    parts: list[str] = []
+    conclusion = str(summary.get("conclusion") or "").strip()
+    if conclusion:
+        parts.append(f"结论：{conclusion}")
+    actions = [str(item).strip() for item in (summary.get("actions") or []) if str(item).strip()]
+    if actions:
+        parts.append("下一步：" + "；".join(actions))
+    text = " ".join(parts).strip() or "（会议没有给出明确结论）"
+    if len(text) > MAX_DECISION_CHARS:
+        text = text[:MAX_DECISION_CHARS].rstrip() + "…"
+    return text
+
+
+def adopt_session(folder: Path, session_id: str) -> dict:
+    """把会议结论采纳为决议：写进改动记录，后续对话的智能体读资料时就能看到。"""
+    ensure_novel_alive(folder)
+    with _sessions_lock:
+        sessions = load_sessions(folder)
+        target = next((item for item in sessions if item.get("id") == session_id), None)
+        if target is None:
+            raise WorkspaceError("没有找到这场会议")
+        if target.get("status") != "done" or not isinstance(target.get("summary"), dict):
+            raise WorkspaceError("会议还没有完成，暂时不能采纳为决议")
+        if target.get("adopted_at"):
+            return {"adopted": False, "already": True, "session": dict(target)}
+        decision = _decision_text(target)
+        append_changelog(folder, STATUS_NAME, f"采纳圆桌会议决议：{target.get('topic') or ''}｜{decision}")
+        target["adopted_at"] = _now()
+        target["decision"] = decision
+        _save_sessions(folder, sessions)
+        return {"adopted": True, "already": False, "decision": decision, "session": dict(target)}
 
 
 def _find_session(folder: Path, session_id: str) -> dict | None:
@@ -276,14 +353,31 @@ def _clean_statement(raw: str) -> str:
 
 
 def _transcript_text(statements: list[dict], limit: int) -> str:
-    parts = [
-        f"第{item.get('round')}轮 · {item.get('name')}：\n{item.get('content')}"
-        for item in statements
-    ]
+    parts: list[str] = []
+    for item in statements:
+        if item.get("kind") == "interjection":
+            parts.append(f"第{item.get('round')}轮 · 用户插话：\n{item.get('content')}")
+        else:
+            parts.append(f"第{item.get('round')}轮 · {item.get('name')}：\n{item.get('content')}")
     text = "\n\n".join(parts)
     if len(text) > limit:
         text = "（更早的发言已省略）\n" + text[-limit:]
     return text or "（暂无发言）"
+
+
+def _drain_interjections(folder: Path, session_id: str, timeline: list[dict], seen: int, round_no: int) -> int:
+    """把用户新发的插话追加进时间线，返回已处理的条数。"""
+    session = _find_session(folder, session_id) or {}
+    items = session.get("interjections")
+    if not isinstance(items, list):
+        return seen
+    while seen < len(items):
+        note = items[seen] if isinstance(items[seen], dict) else {}
+        text = str(note.get("text") or "").strip()
+        if text:
+            timeline.append({"kind": "interjection", "round": round_no, "name": "用户（插话）", "content": text})
+        seen += 1
+    return seen
 
 
 def _statement_messages(
@@ -305,6 +399,7 @@ def _statement_messages(
         instruction = (
             "请阅读其他成员的发言，指出你赞同、反对或需要补充的地方，修正或强化你的观点，控制在 300 字以内。"
         )
+    instruction += "如果记录中有「用户插话」，那是用户的直接要求，请优先遵守并在发言中回应。"
     system = (
         f"{agent.get('prompt') or agent.get('role') or agent.get('name')}\n\n"
         "你现在参加一场圆桌会议，只代表你的职责发言。直接输出发言正文（可用简短 Markdown 列表），"
@@ -354,6 +449,7 @@ def _summarize(
     user = (
         f"会议议题：{topic}\n\n"
         f"发言记录：\n{_transcript_text(statements, SUMMARY_TRANSCRIPT_CHARS)}\n\n"
+        "如果记录中有「用户插话」，那是用户的明确要求，请在结论或下一步中体现。\n"
         "只输出 JSON："
         '{"conclusion":"一两句话的总体结论","consensus":["达成的共识"],'
         '"disagreements":["仍存在的分歧"],"actions":["可执行的下一步"]}。'
@@ -408,16 +504,20 @@ def _run_session(folder: Path, session_id: str, session_factory, fernet, user_id
         context, _budget = orchestrator._context_plan(folder, STATUS_NAME, db, user_id)
         context_text = memory.clip_text(context, CONTEXT_MAX_CHARS)
         statements: list[dict] = []
+        # 时间线 = 成员发言 + 用户插话，后续发言与主持总结都读这一份。
+        timeline: list[dict] = []
+        seen_interjections = 0
 
         for round_no in range(1, rounds + 1):
             for participant in participants:
                 if should_stop():
                     raise TurnCancelled()
+                seen_interjections = _drain_interjections(folder, session_id, timeline, seen_interjections, round_no)
                 agent = agents_by_id.get(str(participant.get("id") or ""))
                 if agent is None:
                     continue
                 _set_progress(folder, session_id, f"第{round_no}轮 · {participant.get('name')} 发言中")
-                messages = _statement_messages(agent, topic, context_text, statements, round_no, rounds)
+                messages = _statement_messages(agent, topic, context_text, timeline, round_no, rounds)
                 raw = orchestrator.complete_for_user(
                     db,
                     fernet,
@@ -433,12 +533,14 @@ def _run_session(folder: Path, session_id: str, session_factory, fernet, user_id
                     "content": _clean_statement(raw),
                 }
                 statements.append(statement)
+                timeline.append(statement)
                 _update_session(folder, session_id, lambda item, statement=statement: item["statements"].append(statement))
 
         if should_stop():
             raise TurnCancelled()
+        seen_interjections = _drain_interjections(folder, session_id, timeline, seen_interjections, rounds)
         _set_progress(folder, session_id, "主持人正在汇总共识与分歧")
-        summary = _summarize(folder, registry, topic, statements, db, fernet, user_id, should_stop)
+        summary = _summarize(folder, registry, topic, timeline, db, fernet, user_id, should_stop)
 
         def finish(item: dict) -> None:
             item["summary"] = summary

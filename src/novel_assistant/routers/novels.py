@@ -89,6 +89,8 @@ from novel_assistant.schemas import (
     NovelFileUpdate,
     NovelFileVersionDetail,
     NovelPublic,
+    RoundtableAdoptRequest,
+    RoundtableInterjectRequest,
     RoundtableStartRequest,
 )
 from novel_assistant.workspace import (
@@ -466,6 +468,40 @@ def stop_roundtable(
     except WorkspaceError as exc:
         _raise_workspace(exc)
     raise HTTPException(status_code=500, detail="无法停止圆桌会议")
+
+
+@router.post("/{novel_id}/roundtable/interject")
+def interject_roundtable(
+    novel_id: str,
+    payload: RoundtableInterjectRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """会议进行中插话：从下一位发言者开始生效，也会进入主持总结。"""
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        item = roundtable.add_interjection(_folder(request, current_user, novel), payload.session_id, payload.text)
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    return {"interjection": item}
+
+
+@router.post("/{novel_id}/roundtable/adopt")
+def adopt_roundtable(
+    novel_id: str,
+    payload: RoundtableAdoptRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """把会议结论采纳为决议：写进改动记录，后续对话的智能体读资料时能看到。"""
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        return roundtable.adopt_session(_folder(request, current_user, novel), payload.session_id)
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    raise HTTPException(status_code=500, detail="无法采纳圆桌会议决议")
 
 
 @router.get("/{novel_id}/files/history", response_model=NovelFileHistoryList)

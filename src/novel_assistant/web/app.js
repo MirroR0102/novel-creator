@@ -42,6 +42,7 @@ const state = {
   roundtableData: null,
   roundtablePollTimer: null,
   roundtableSig: "",
+  roundtableInterjectDraft: "",
 };
 
 const THEME_KEY = "theme";
@@ -414,6 +415,7 @@ function resetAppState() {
   state.roundtableSelected = "";
   state.roundtableData = null;
   state.roundtableSig = "";
+  state.roundtableInterjectDraft = "";
   state.novels = [];
   state.registries = {};
   state.expandedId = "";
@@ -4093,11 +4095,28 @@ function roundtableSignature(data) {
       item.id,
       item.status,
       (item.statements || []).length,
+      (item.interjections || []).length,
       item.summary ? 1 : 0,
+      item.adopted_at || "",
       item.error || "",
       item.progress || "",
     ]),
   });
+}
+
+function roundtableHandoffMessage(session) {
+  const summary = (session && session.summary) || {};
+  const lines = ["【圆桌会议纪要】", `议题：${(session && session.topic) || ""}`, `结论：${summary.conclusion || "（无）"}`];
+  const block = (label, items) => {
+    if (!items || !items.length) return;
+    lines.push(`${label}：`);
+    items.forEach((text) => lines.push(`- ${text}`));
+  };
+  block("共识", summary.consensus);
+  block("分歧", summary.disagreements);
+  block("下一步", summary.actions);
+  lines.push("", "请根据以上会议纪要，把需要落实的修改更新到对应的共享资料中，并在改动记录里说明。");
+  return lines.join("\n");
 }
 
 function scheduleRoundtableRefresh(active) {
@@ -4193,29 +4212,44 @@ function paintRoundtable(body, data) {
       </div>`;
 
   const statements = (selected && selected.statements) || [];
+  const interjections = (selected && selected.interjections) || [];
+  const maxInterjections = Number(limits.max_interjections || 5);
+  const interjectionsLeft = Math.max(0, maxInterjections - interjections.length);
+  const interjectionsByAfter = new Map();
+  interjections.forEach((item) => {
+    const key = Number(item.after || 0);
+    if (!interjectionsByAfter.has(key)) interjectionsByAfter.set(key, []);
+    interjectionsByAfter.get(key).push(item);
+  });
+  const interjectionHtml = (item) => `
+    <article class="rt-statement rt-interjection">
+      <div class="rt-speaker">你 · 插话</div>
+      <div class="rt-statement-body">${escapeHtml(item.text || "")}</div>
+    </article>`;
+  const interjectionsAfter = (count) => (interjectionsByAfter.get(count) || []).map(interjectionHtml).join("");
   const totalRounds = Number((selected && selected.rounds) || 0);
   const roundNumbers = [...new Set(statements.map((item) => Number(item.round) || 1))].sort((a, b) => a - b);
   for (let roundNo = 1; roundNo <= totalRounds; roundNo += 1) {
     if (!roundNumbers.includes(roundNo)) roundNumbers.push(roundNo);
   }
   roundNumbers.sort((a, b) => a - b);
-  const statementHtml = roundNumbers
-    .map((roundNo) => {
-      const items = statements.filter((item) => Number(item.round) === roundNo);
-      if (!items.length) return "";
-      const rows = items
-        .map((item) => {
-          const index = statements.indexOf(item);
-          return `
+  const statementParts = [interjectionsAfter(0)];
+  roundNumbers.forEach((roundNo) => {
+    const items = statements.filter((item) => Number(item.round) === roundNo);
+    if (!items.length) return;
+    const rows = items
+      .map((item) => {
+        const index = statements.indexOf(item);
+        return `
             <article class="rt-statement">
               <div class="rt-speaker">${escapeHtml(item.name || item.agent_id || "成员")}</div>
               <div class="rt-statement-body md-body" data-rt-body="${index}"></div>
-            </article>`;
-        })
-        .join("");
-      return `<section class="rt-round"><div class="rt-round-head">第 ${roundNo} 轮</div>${rows}</section>`;
-    })
-    .join("");
+            </article>${interjectionsAfter(index + 1)}`;
+      })
+      .join("");
+    statementParts.push(`<section class="rt-round"><div class="rt-round-head">第 ${roundNo} 轮</div>${rows}</section>`);
+  });
+  const statementHtml = statementParts.join("");
 
   const summary = selected && selected.summary;
   const listHtml = (items) =>
@@ -4230,11 +4264,25 @@ function paintRoundtable(body, data) {
           <div class="rt-summary-col"><h4>分歧</h4>${listHtml(summary.disagreements)}</div>
           <div class="rt-summary-col"><h4>下一步</h4>${listHtml(summary.actions)}</div>
         </div>
+        <div class="rt-summary-actions">
+          <button class="btn" id="rt-to-main" type="button">交给主智能体执行</button>
+          <button class="btn secondary" id="rt-adopt" type="button"${selected.adopted_at ? " disabled" : ""}>${selected.adopted_at ? "已采纳为决议" : "采纳为决议"}</button>
+          <span class="muted rt-adopted">${selected.adopted_at ? `已于 ${escapeHtml(selected.adopted_at)} 写入改动记录` : "「采纳为决议」会把结论写进改动记录，后续对话的智能体都能读到。"}</span>
+        </div>
       </section>`
     : "";
   const progressLine =
     selected && selected.status === "running"
       ? `<div class="rt-progress"><span class="wb-pulse"></span>${escapeHtml(selected.progress || data.progress || "正在进行…")}</div>`
+      : "";
+  const interjectBox =
+    selected && selected.status === "running"
+      ? `
+        <div class="rt-interject">
+          <input id="rt-interject-input" type="text" maxlength="${Number(limits.max_interjection_chars || 300)}" placeholder="${interjectionsLeft > 0 ? `插话（从下一位发言者开始生效，还可插 ${interjectionsLeft} 次）` : "本场插话次数已用完"}"${interjectionsLeft > 0 ? "" : " disabled"} />
+          <button class="btn secondary small" id="rt-interject-send" type="button"${interjectionsLeft > 0 ? "" : " disabled"}>插话</button>
+        </div>
+        <div class="error" data-rt-interject-error></div>`
       : "";
   const errorLine = selected && selected.error ? `<div class="error">${escapeHtml(selected.error)}</div>` : "";
   const detailHtml = selected
@@ -4250,6 +4298,7 @@ function paintRoundtable(body, data) {
           <span class="rt-status ${escapeHtml(selected.status || "")}">${escapeHtml(ROUNDTABLE_STATUS_LABELS[selected.status] || selected.status || "")}</span>
         </div>
         ${progressLine}${errorLine}
+        ${interjectBox}
         ${statementHtml || (selected.status === "running" ? "" : '<div class="muted">本次会议没有发言记录。</div>')}
         ${summaryHtml}
       </section>`
@@ -4282,6 +4331,18 @@ function paintRoundtable(body, data) {
     </div>
   `;
   body.scrollTop = scrollTop;
+
+  const interjectInput = body.querySelector("#rt-interject-input");
+  if (interjectInput) {
+    if (state.roundtableInterjectDraft) {
+      interjectInput.value = state.roundtableInterjectDraft;
+      interjectInput.focus();
+      interjectInput.setSelectionRange(interjectInput.value.length, interjectInput.value.length);
+    }
+    interjectInput.addEventListener("input", () => {
+      state.roundtableInterjectDraft = interjectInput.value;
+    });
+  }
 
   if (statements.length) {
     body.querySelectorAll("[data-rt-body]").forEach((node) => {
@@ -4335,6 +4396,81 @@ function paintRoundtable(body, data) {
       } catch (err) {
         stopBtn.disabled = false;
       }
+    });
+  }
+  const interjectSend = body.querySelector("#rt-interject-send");
+  if (interjectSend && selected) {
+    const errBox = body.querySelector("[data-rt-interject-error]");
+    const submitInterjection = async () => {
+      const input = body.querySelector("#rt-interject-input");
+      const text = ((input && input.value) || "").trim();
+      if (!text) {
+        if (errBox) errBox.textContent = "请先写下要插的话。";
+        return;
+      }
+      interjectSend.disabled = true;
+      if (errBox) errBox.textContent = "";
+      try {
+        await api(`/api/novels/${state.novel.id}/roundtable/interject`, {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ session_id: selected.id, text }),
+        });
+        state.roundtableInterjectDraft = "";
+        showToast("已插话，会从下一位发言者开始生效");
+        await renderRoundtable(body);
+      } catch (err) {
+        interjectSend.disabled = false;
+        if (errBox) errBox.textContent = err.message || "插话失败，请稍后重试";
+      }
+    };
+    interjectSend.addEventListener("click", submitInterjection);
+    const input = body.querySelector("#rt-interject-input");
+    if (input) {
+      input.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          submitInterjection();
+        }
+      });
+    }
+  }
+  const adoptBtn = body.querySelector("#rt-adopt");
+  if (adoptBtn && selected) {
+    adoptBtn.addEventListener("click", async () => {
+      adoptBtn.disabled = true;
+      try {
+        const res = await api(`/api/novels/${state.novel.id}/roundtable/adopt`, {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ session_id: selected.id }),
+        });
+        showToast(res.already ? "这场会议的决议已经采纳过了" : "已采纳为决议，写入改动记录");
+        await renderRoundtable(body);
+      } catch (err) {
+        adoptBtn.disabled = false;
+        showToast(err.message || "采纳失败，请稍后重试");
+      }
+    });
+  }
+  const toMainBtn = body.querySelector("#rt-to-main");
+  if (toMainBtn && selected) {
+    toMainBtn.addEventListener("click", async () => {
+      const novelId = state.novel.id;
+      const key = chatKey(novelId, "main");
+      if (state.pendingChats[key]) {
+        showToast("主智能体正在生成中，等它完成后再试");
+        return;
+      }
+      const message = roundtableHandoffMessage(selected);
+      state.agentId = "main";
+      state.view = "chat";
+      state.roundtableInterjectDraft = "";
+      await renderShell();
+      const input = document.querySelector("#chat-input");
+      if (!input) return;
+      input.value = message;
+      await sendChat();
     });
   }
   body.querySelectorAll("[data-rt-session]").forEach((btn) => {

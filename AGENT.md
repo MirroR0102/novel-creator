@@ -392,3 +392,14 @@
 - 新增 `使用指南.md`（仓库根目录，面向普通用户）：第一次使用（注册、配置模型、新建小说、第一句话）、界面导览、对话、工作台、设定中心、章节与写作（写作卡、自动核对规则、编辑器、选区改稿、历史版本）、共享资料（在线编辑/上传/导出/历史）、圆桌会议、自建子智能体、外观与账号、常见问题、快捷操作速查；README 顶部加了一行链接。
 - 项目整体总结写到桌面 `小说生成助手-项目总结.md`（不入库）：定位、技术栈与架构、存储结构、后端模块清单、功能全景、关键设计决策、部署运维、测试质量、迭代历程、已知限制与后续方向、文件索引。
 - 仅文档改动，未改代码与缓存版本，无需部署重启；提交后推送 GitHub。
+
+## 2026-12-30 圆桌会议会后落地与中途插话
+
+- `roundtable.py`：会话新增 `interjections`（id/text/at/after）、`adopted_at`、`decision`；`get_state.limits` 增加 `max_interjections=5`、`max_interjection_chars=300`。
+  - `add_interjection(folder, session_id, text)`：仅 `status=running` 可插话，最多 5 次、每次 ≤300 字；记录 `after`（插话时已有发言条数）供前端在发言流中定位；会议结束后返回 400。
+  - 后台线程维护 `timeline`（成员发言 + 用户插话）：每位发言者前用 `_drain_interjections` 把新插话加入时间线，`_transcript_text` 渲染为「第N轮 · 用户插话」；发言提示词与主持总结提示词都要求把用户插话当作直接要求并回应。
+  - `adopt_session(folder, session_id)`：仅 `status=done` 且有纪要可采纳；「结论 + 下一步」裁剪到 `MAX_DECISION_CHARS=800` 后写入改动记录「采纳圆桌会议决议：{议题}｜…」，会话记 `adopted_at`/`decision`；重复采纳返回 `already=True` 不重复写。
+- 路由：`POST /api/novels/{id}/roundtable/interject`（`RoundtableInterjectRequest`）、`POST /api/novels/{id}/roundtable/adopt`（`RoundtableAdoptRequest`）。
+- 前端圆桌页：运行中在进度下显示插话输入框（剩余次数、Enter 发送、轮询重绘时保留草稿与焦点）；发言流按 `after` 把插话插到对应位置（虚线样式「你 · 插话」）；纪要下方新增「交给主智能体执行」（`roundtableHandoffMessage` 拼纪要，切到主智能体对话并自动发送）与「采纳为决议」（已采纳后置灰并显示时间）；`roundtableSignature` 纳入插话数与采纳状态。
+- 样式：`.rt-interject`、`.rt-interjection`、`.rt-summary-actions`、`.rt-adopted`；`sw.js` 缓存 v41 → v42（14 个测试文件同步）。
+- 测试：`tests/test_part26_roundtable.py` 新增 3 项（插话进入下一位发言者与主持总结提示词、结束后拒绝插话与次数上限/未知会议、采纳写改动记录且只写一次、未完成会议拒绝采纳）；全套 pytest 386 passed；无头 Chrome 冒烟（采纳为决议写改动记录 → 交给主智能体执行自动发送并收到回复 → 运行中插话并在会议结束后保留）通过，截图在 `.workbuddy/shots/roundtable_followup/`。

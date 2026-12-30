@@ -421,3 +421,22 @@ class RoundtableStartRequest(BaseModel):
         if len(cleaned) > 200:
             raise ValueError("会议议题最多 200 个字符")
         return cleaned
+
+
+class RoundtableInterjectRequest(BaseModel):
+    session_id: str = Field(min_length=1, max_length=80)
+    text: str = Field(min_length=1, max_length=300)
+
+    @field_validator("text")
+    @classmethod
+    def _validate_text(cls, value: str) -> str:
+        cleaned = " ".join(value.replace("\r", " ").replace("\n", " ").split())
+        if not cleaned:
+            raise ValueError("请先写下要插的话")
+        if len(cleaned) > 300:
+            raise ValueError("插话最多 300 个字")
+        return cleaned
+
+
+class RoundtableAdoptRequest(BaseModel):
+    session_id: str = Field(min_length=1, max_length=80)
