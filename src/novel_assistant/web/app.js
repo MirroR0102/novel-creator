@@ -14,6 +14,8 @@ const state = {
   chapterMtime: 0,
   chapterHistoryOpen: false,
   chapterHistoryPreview: "",
+  studioTab: "characters",
+  studioFocusIssue: "",
   view: "chat",
   settings: null,
   providers: [],
@@ -393,6 +395,8 @@ function resetAppState() {
   state.chapterMtime = 0;
   state.chapterHistoryOpen = false;
   state.chapterHistoryPreview = "";
+  state.studioTab = "characters";
+  state.studioFocusIssue = "";
   state.view = "chat";
   state.settings = null;
   state.providers = [];
@@ -523,6 +527,26 @@ function renderSidebar(sidebar) {
         sub.appendChild(btn);
       });
       sub.appendChild($('<div class="group-label">页面</div>'));
+      const workbenchBtn = document.createElement("button");
+      workbenchBtn.type = "button";
+      workbenchBtn.className = `agent-item ${state.novel && state.novel.id === novel.id && state.view === "workbench" ? "active" : ""}`;
+      workbenchBtn.textContent = "工作台";
+      workbenchBtn.addEventListener("click", async () => {
+        if (!(await selectNovel(novel.id, state.agentId, false))) return;
+        state.view = "workbench";
+        await renderShell();
+      });
+      sub.appendChild(workbenchBtn);
+      const studioBtn = document.createElement("button");
+      studioBtn.type = "button";
+      studioBtn.className = `agent-item ${state.novel && state.novel.id === novel.id && state.view === "studio" ? "active" : ""}`;
+      studioBtn.textContent = "设定中心";
+      studioBtn.addEventListener("click", async () => {
+        if (!(await selectNovel(novel.id, state.agentId, false))) return;
+        state.view = "studio";
+        await renderShell();
+      });
+      sub.appendChild(studioBtn);
       const chaptersBtn = document.createElement("button");
       chaptersBtn.type = "button";
       chaptersBtn.className = `agent-item ${state.novel && state.novel.id === novel.id && state.view === "chapters" ? "active" : ""}`;
@@ -836,6 +860,8 @@ async function renderMain(main) {
   else if (!state.novel) renderWelcome(main.querySelector("#chat-body"));
   else if (state.view === "files") await renderFiles(main);
   else if (state.view === "chapters") await renderChapters(main);
+  else if (state.view === "workbench") await renderWorkbench(main.querySelector("#chat-body"));
+  else if (state.view === "studio") await renderStudio(main.querySelector("#chat-body"));
   else if (state.view === "custom") renderCustom(main.querySelector("#chat-body"));
   else await renderChat(main.querySelector("#chat-body"));
 }
@@ -992,6 +1018,8 @@ function titleParts() {
   if (state.view === "settings") return { crumb: "", title: "模型设置" };
   if (!state.novel) return { crumb: "", title: "开始使用" };
   const novelTitle = state.novel.title;
+  if (state.view === "workbench") return { crumb: novelTitle, title: "工作台" };
+  if (state.view === "studio") return { crumb: novelTitle, title: "设定中心" };
   if (state.view === "chapters") return { crumb: novelTitle, title: "章节" };
   if (state.view === "files") return { crumb: novelTitle, title: "共享资料" };
   if (state.view === "custom") return { crumb: novelTitle, title: "自建子智能体" };
@@ -2562,6 +2590,573 @@ function openFileHistoryDialog(path) {
     });
 }
 
+
+const CHAPTER_STATUS_LABELS = {
+  planned: "待写",
+  drafting: "写作中",
+  draft: "草稿",
+  reviewed: "已审",
+  written: "已写",
+};
+const SEVERITY_LABELS = { error: "错误", warning: "提醒", suggestion: "建议" };
+const REVIEW_STATUS_LABELS = { open: "待处理", fixed: "已修复", ignored: "已忽略" };
+const STUDIO_TABS = [
+  { id: "characters", label: "人物" },
+  { id: "world", label: "世界观" },
+  { id: "timeline", label: "时间线" },
+  { id: "foreshadowing", label: "伏笔" },
+  { id: "review", label: "审稿问题" },
+];
+
+function statusPill(status, label) {
+  return `<span class="status-pill ${escapeHtml(status || "")}">${escapeHtml(label)}</span>`;
+}
+
+function studioChapterMap(data) {
+  const map = {};
+  ((data.workbench && data.workbench.chapters) || []).forEach((entry) => {
+    if (entry.number !== null && entry.number !== undefined) map[entry.number] = entry;
+  });
+  return map;
+}
+
+function studioCharacterNames(data) {
+  const map = {};
+  ((data.characters && data.characters.items) || []).forEach((item) => {
+    if (item.id) map[item.id] = item.name || item.id;
+  });
+  return map;
+}
+
+function studioChapterChip(number, data) {
+  if (number === null || number === undefined || number === "") return "";
+  const entry = studioChapterMap(data)[number];
+  if (entry && entry.has_file) {
+    return `<button class="chip link" type="button" data-studio-chapter="${escapeHtml(entry.path)}">第${escapeHtml(String(number))}章</button>`;
+  }
+  return `<span class="chip">第${escapeHtml(String(number))}章${entry ? " · 待写" : ""}</span>`;
+}
+
+function studioEmptyHtml(title, hint) {
+  return `
+    <div class="studio-empty">
+      <div class="studio-empty-title">${escapeHtml(title)}</div>
+      <p class="muted studio-empty-hint">${escapeHtml(hint || "")}</p>
+      <button class="btn secondary" id="studio-go-chat" type="button">去和主智能体对话</button>
+    </div>
+  `;
+}
+
+function staleTip(section, sourceLabel) {
+  if (!section || !section.stale) return "";
+  return `<div class="stale-tip">${escapeHtml(sourceLabel)}在上次整理后有改动，这里的内容可能已过期。</div>`;
+}
+
+async function openChapterFromStudio(path) {
+  if (!state.novel || !path) return;
+  state.view = "chapters";
+  state.chapterPath = path;
+  state.chapterEditing = false;
+  state.chapterHistoryOpen = false;
+  state.chapterHistoryPreview = "";
+  await renderShell();
+}
+
+async function goToMainChat() {
+  if (!state.novel) return;
+  state.agentId = "main";
+  state.view = "chat";
+  await renderShell();
+}
+
+async function renderWorkbench(body) {
+  if (!state.novel) return;
+  const novelId = state.novel.id;
+  let data;
+  try {
+    data = await api(`/api/novels/${novelId}/studio`, { headers: authHeaders() });
+  } catch (err) {
+    if (!body.isConnected) return;
+    body.innerHTML = `<div class="panel-page"><div class="empty">${escapeHtml(err.message || "工作台加载失败，请稍后重试。")}</div></div>`;
+    return;
+  }
+  if (!body.isConnected || !state.novel || state.novel.id !== novelId || state.view !== "workbench") return;
+  paintWorkbench(body, data);
+}
+
+function paintWorkbench(body, data) {
+  const wb = data.workbench || {};
+  const counts = wb.counts || {};
+  const review = data.review || {};
+  const total = Number(counts.total_words || 0);
+  const target = Number(counts.target_words || 0);
+  const percent = target > 0 ? Math.min(100, Math.round((total / target) * 100)) : 0;
+  const progressText = target > 0 ? `${formatNumber(total)} / ${formatNumber(target)} 字 · ${percent}%` : `${formatNumber(total)} 字`;
+  const pipeline = wb.pipeline || [];
+  const chapters = wb.chapters || [];
+  const changes = wb.recent_changes || [];
+  const visibleChanges = changes.slice(0, 8);
+  const activity = wb.activity || [];
+  const openIssues = ((review.issues || [])).filter((issue) => (issue.status || "open") === "open");
+  const issueOpen = Number(counts.issue_open || openIssues.length);
+
+  const activityHtml = activity.length
+    ? `<div class="wb-activity">${activity
+        .map((item) => `<span class="wb-activity-item"><span class="wb-pulse"></span><span>正在工作：<b>${escapeHtml(item.name)}</b> · ${escapeHtml(item.progress)}</span></span>`)
+        .join("")}</div>`
+    : "";
+
+  const pipelineHtml = pipeline
+    .map((stage) => {
+      const actionText = stage.status === "done" ? "查看" : stage.id === "review" ? "查看清单" : "去处理";
+      return `
+        <button class="pipeline-card ${escapeHtml(stage.status || "")}" type="button" data-stage="${escapeHtml(stage.id)}">
+          <span class="pipeline-title"><span class="pipeline-dot"></span>${escapeHtml(stage.title)}</span>
+          <span class="pipeline-summary">${escapeHtml(stage.summary || "")}</span>
+          <span class="pipeline-action">${actionText} →</span>
+        </button>`;
+    })
+    .join("");
+
+  const chapterHtml = chapters.length
+    ? chapters
+        .map((entry) => {
+          const card = entry.card || {};
+          const status = entry.status || "written";
+          const statusLabel = CHAPTER_STATUS_LABELS[status] || status;
+          const metaParts = [];
+          if (entry.has_file) {
+            metaParts.push(`${formatNumber(entry.words)} 字`);
+            if (entry.updated_at) metaParts.push(entry.updated_at);
+          } else {
+            if (card.target_words) metaParts.push(`目标 ${formatNumber(card.target_words)} 字`);
+            metaParts.push("章节卡");
+          }
+          const goalHtml = !entry.has_file && card.goal ? `<span class="wb-chapter-goal">${escapeHtml(card.goal)}</span>` : "";
+          const noText = entry.number !== null && entry.number !== undefined ? `第${entry.number}章` : "章节";
+          let titleText = entry.title || entry.name || "";
+          if (noText !== "章节") {
+            const prefix = `${noText} `;
+            if (titleText.startsWith(prefix)) titleText = titleText.slice(prefix.length);
+          }
+          return `
+            <button class="wb-chapter ${entry.has_file ? "" : "is-planned"}" type="button" data-wb-chapter="${escapeHtml(entry.path || "")}" data-has-file="${entry.has_file ? "1" : "0"}" title="${entry.has_file ? "打开章节" : "去章节页续写"}">
+              <span class="wb-chapter-no">${escapeHtml(noText)}</span>
+              <span class="wb-chapter-main">
+                <span class="wb-chapter-title">${escapeHtml(titleText)}</span>
+                <span class="wb-chapter-meta">${escapeHtml(metaParts.join(" · "))}</span>
+                ${goalHtml}
+              </span>
+              ${statusPill(status, statusLabel)}
+            </button>`;
+        })
+        .join("")
+    : `<div class="studio-empty"><div class="studio-empty-title">还没有章节</div><p class="muted studio-empty-hint">可以点上方「章节计划」或「正文」进入章节页，让写作智能体开始第一章。</p></div>`;
+
+  const issueHtml = openIssues.length
+    ? openIssues
+        .slice(0, 3)
+        .map((issue) => {
+          const severity = issue.severity || "suggestion";
+          return `
+            <button class="issue-mini" type="button" data-wb-issue="${escapeHtml(issue.id || "")}">
+              <span class="row">
+                <span class="sev-tag ${escapeHtml(severity)}">${escapeHtml(SEVERITY_LABELS[severity] || severity)}</span>
+                <span class="issue-mini-title">第${escapeHtml(String(issue.chapter ?? "?"))}章 · ${escapeHtml(issue.type || "审稿问题")}</span>
+              </span>
+              <span class="issue-mini-desc">${escapeHtml(issue.description || "")}</span>
+            </button>`;
+        })
+        .join("")
+    : review.available
+      ? `<div class="muted wb-empty-line">没有待处理的审稿问题。</div>`
+      : `<div class="muted wb-empty-line">还没有审稿报告。</div>`;
+
+  const changeHtml = visibleChanges.length
+    ? `<ol class="wb-change-list">${visibleChanges
+        .map(
+          (change) => `
+          <li class="wb-change">
+            <span class="wb-change-head"><span>${escapeHtml(change.time || "")}</span><span class="wb-change-actor">${escapeHtml(change.actor || "系统")}</span></span>
+            <span class="wb-change-summary">${escapeHtml(change.summary || "")}</span>
+          </li>`
+        )
+        .join("")}</ol>`
+    : `<div class="muted wb-empty-line">还没有改动记录。</div>`;
+
+  body.innerHTML = `
+    <div class="panel-page wb-page">
+      <section class="progress-card wb-hero">
+        <div class="wb-hero-head">
+          <div>
+            <div class="wb-eyebrow">创作总览</div>
+            <div class="wb-hero-title">《${escapeHtml((state.novel && state.novel.title) || "")}》</div>
+          </div>
+          <div class="wb-progress-num">${progressText}</div>
+        </div>
+        <div class="progress-track wb-progress-track"><div class="progress-fill" style="width:${percent}%"></div></div>
+        <div class="wb-stats">
+          <div class="wb-stat"><b>${formatNumber(counts.chapter_count || 0)}</b><span>已写章节</span></div>
+          <div class="wb-stat"><b>${formatNumber(counts.planned_count || 0)}</b><span>待写章节</span></div>
+          <div class="wb-stat"><b>${formatNumber(counts.character_count || 0)}</b><span>人物</span></div>
+          <div class="wb-stat"><b>${formatNumber(issueOpen)}</b><span>待处理问题</span></div>
+        </div>
+        ${activityHtml}
+      </section>
+
+      <section class="wb-section">
+        <div class="section-head"><h3>创作流水线</h3><span class="muted">从设定到审稿</span></div>
+        <div class="pipeline-grid">${pipelineHtml}</div>
+      </section>
+
+      <div class="wb-cols">
+        <section class="wb-section">
+          <div class="section-head"><h3>章节看板</h3><span class="muted">已写 ${formatNumber(counts.chapter_count || 0)} 章 · 待写 ${formatNumber(counts.planned_count || 0)} 章</span></div>
+          <div class="wb-chapter-list">${chapterHtml}</div>
+        </section>
+        <aside class="wb-side">
+          <section class="wb-section wb-side-card">
+            <div class="section-head">
+              <h3>待处理问题</h3>
+              ${review.available ? '<button class="btn secondary small" type="button" data-wb-open-review>查看清单</button>' : ""}
+            </div>
+            ${issueHtml}
+          </section>
+          <section class="wb-section wb-side-card">
+            <div class="section-head"><h3>最近改动</h3><span class="muted">最近 ${visibleChanges.length} 条${changes.length > visibleChanges.length ? `（共 ${changes.length} 条）` : ""}</span></div>
+            ${changeHtml}
+          </section>
+        </aside>
+      </div>
+    </div>
+  `;
+
+  body.querySelectorAll("[data-stage]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const stage = pipeline.find((item) => item.id === btn.dataset.stage);
+      if (!stage) return;
+      if (stage.action === "file") {
+        state.filePath = stage.target || "大纲.md";
+        state.view = "files";
+        state.filesOpen = false;
+        await renderShell();
+      } else if (stage.action === "review") {
+        state.studioTab = "review";
+        state.view = "studio";
+        await renderShell();
+      } else {
+        state.view = "chapters";
+        state.chapterPath = "";
+        state.chapterEditing = false;
+        state.chapterHistoryOpen = false;
+        await renderShell();
+      }
+    });
+  });
+  body.querySelectorAll("[data-wb-chapter]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (btn.dataset.hasFile === "1") {
+        await openChapterFromStudio(btn.dataset.wbChapter);
+        return;
+      }
+      state.view = "chapters";
+      state.chapterPath = "";
+      state.chapterEditing = false;
+      state.chapterHistoryOpen = false;
+      await renderShell();
+    });
+  });
+  body.querySelectorAll("[data-wb-issue]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      state.studioTab = "review";
+      state.studioFocusIssue = btn.dataset.wbIssue || "";
+      state.view = "studio";
+      await renderShell();
+    });
+  });
+  const reviewBtn = body.querySelector("[data-wb-open-review]");
+  if (reviewBtn) {
+    reviewBtn.addEventListener("click", async () => {
+      state.studioTab = "review";
+      state.view = "studio";
+      await renderShell();
+    });
+  }
+}
+
+async function renderStudio(body) {
+  if (!state.novel) return;
+  const novelId = state.novel.id;
+  let data;
+  try {
+    data = await api(`/api/novels/${novelId}/studio`, { headers: authHeaders() });
+  } catch (err) {
+    if (!body.isConnected) return;
+    body.innerHTML = `<div class="panel-page"><div class="empty">${escapeHtml(err.message || "设定中心加载失败，请稍后重试。")}</div></div>`;
+    return;
+  }
+  if (!body.isConnected || !state.novel || state.novel.id !== novelId || state.view !== "studio") return;
+  if (!STUDIO_TABS.some((tab) => tab.id === state.studioTab)) state.studioTab = "characters";
+  paintStudio(body, data);
+}
+
+function paintStudio(body, data) {
+  const characters = data.characters || {};
+  const timeline = data.timeline || {};
+  const foreshadowing = data.foreshadowing || {};
+  const review = data.review || {};
+  const openIssues = Number((review.summary && review.summary.open) || 0);
+  const foreshadowItems = foreshadowing.items || [];
+  const foreshadowOpen = foreshadowItems.filter((item) => (item.status || "open") !== "resolved").length;
+  const tabMeta = {
+    characters: (characters.items || []).length,
+    world: null,
+    timeline: (timeline.events || []).length,
+    foreshadowing: foreshadowOpen,
+    review: openIssues,
+  };
+  const tabsHtml = STUDIO_TABS.map((tab) => {
+    const count = tabMeta[tab.id];
+    const badge =
+      count === null || count === undefined || count === 0
+        ? ""
+        : `<span class="studio-tab-badge ${tab.id === "review" ? "danger" : ""}">${count}</span>`;
+    return `<button class="studio-tab ${state.studioTab === tab.id ? "active" : ""}" type="button" role="tab" aria-selected="${state.studioTab === tab.id ? "true" : "false"}" data-studio-tab="${tab.id}">${escapeHtml(tab.label)}${badge}</button>`;
+  }).join("");
+
+  let content = "";
+  if (state.studioTab === "characters") content = studioCharactersHtml(data);
+  else if (state.studioTab === "world") content = studioWorldHtml(data);
+  else if (state.studioTab === "timeline") content = studioTimelineHtml(data);
+  else if (state.studioTab === "foreshadowing") content = studioForeshadowingHtml(data);
+  else content = studioReviewHtml(data);
+
+  body.innerHTML = `
+    <div class="panel-page studio-page">
+      <div class="studio-tabs" role="tablist" aria-label="设定中心">${tabsHtml}</div>
+      <div class="studio-content" id="studio-content">${content}</div>
+    </div>
+  `;
+
+  body.querySelectorAll("[data-studio-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.studioTab = btn.dataset.studioTab || "characters";
+      paintStudio(body, data);
+    });
+  });
+  body.querySelectorAll("[data-studio-chapter]").forEach((btn) => {
+    btn.addEventListener("click", () => openChapterFromStudio(btn.dataset.studioChapter));
+  });
+  const goChat = body.querySelector("#studio-go-chat");
+  if (goChat) goChat.addEventListener("click", goToMainChat);
+
+  if (state.studioFocusIssue) {
+    const target = Array.from(body.querySelectorAll("[data-issue-id]")).find(
+      (node) => node.dataset.issueId === state.studioFocusIssue
+    );
+    if (target) target.scrollIntoView({ block: "center" });
+    state.studioFocusIssue = "";
+  }
+}
+
+function studioCharactersHtml(data) {
+  const section = data.characters || {};
+  if (!section.available) {
+    return studioEmptyHtml("还没有结构化人物设定", "可以让主智能体根据 人物设定.md 整理人物卡，再回到这里查看。");
+  }
+  const items = section.items || [];
+  const relationships = section.relationships || [];
+  const names = studioCharacterNames(data);
+  const cards = items
+    .map((ch) => {
+      const tags = (ch.personality || []).map((tag) => `<span class="chip">${escapeHtml(tag)}</span>`).join("");
+      const aliases = ch.aliases && ch.aliases.length ? `<div class="character-sub">又称：${escapeHtml(ch.aliases.join("、"))}</div>` : "";
+      const fields = [
+        ["身份", [ch.identity, ch.age ? `${ch.age} 岁` : ""].filter(Boolean).join(" · ")],
+        ["动机", ch.motivation],
+        ["秘密", ch.secret],
+        ["成长线", ch.arc],
+        ["外貌", ch.appearance],
+      ]
+        .filter(([, value]) => value)
+        .map(([label, value]) => `<div class="character-field"><b>${escapeHtml(label)}</b>${escapeHtml(value)}</div>`)
+        .join("");
+      const appearances = ch.appearances || [];
+      const appearancesHtml = appearances.length
+        ? appearances
+            .map((appearance) => `<button class="chip link" type="button" data-studio-chapter="${escapeHtml(appearance.path)}">第${escapeHtml(String(appearance.number ?? appearance.name))}章</button>`)
+            .join("")
+        : '<span class="muted">正文中暂未出场</span>';
+      const statusTag = ch.status === "missing" ? statusPill("warn", "失踪") : "";
+      return `
+        <article class="character-card">
+          <div class="character-head">
+            <span class="character-name">${escapeHtml(ch.name || "未命名人物")}</span>
+            <span class="row">${statusTag}${ch.role ? `<span class="character-role">${escapeHtml(ch.role)}</span>` : ""}</span>
+          </div>
+          ${aliases}
+          ${tags ? `<div class="chip-row">${tags}</div>` : ""}
+          ${fields}
+          <div class="link-row"><span>出场：</span>${appearancesHtml}</div>
+        </article>`;
+    })
+    .join("");
+  const relationsHtml = relationships
+    .map((rel) => {
+      const from = names[rel.from] || rel.from || "";
+      const to = names[rel.to] || rel.to || "";
+      return `
+        <div class="relation-item">
+          <div class="relation-head">
+            <span class="relation-name">${escapeHtml(from)}</span>
+            <span class="relation-type">— ${escapeHtml(rel.type || "关系")} →</span>
+            <span class="relation-name">${escapeHtml(to)}</span>
+          </div>
+          ${rel.note ? `<div class="relation-note">${escapeHtml(rel.note)}</div>` : ""}
+        </div>`;
+    })
+    .join("");
+  return `
+    ${staleTip(section, "人物设定.md")}
+    <div class="studio-meta">更新于 ${escapeHtml(section.updated_at || "—")} · ${items.length} 位人物${relationships.length ? ` · ${relationships.length} 条关系` : ""}</div>
+    ${items.length ? `<div class="character-grid">${cards}</div>` : `<div class="studio-empty"><div class="studio-empty-title">人物卡是空的</div></div>`}
+    ${relationsHtml ? `<h4 class="section-subtitle">人物关系</h4><div class="relation-list">${relationsHtml}</div>` : ""}
+  `;
+}
+
+function studioWorldHtml(data) {
+  const section = data.world || {};
+  if (!section.available) {
+    return studioEmptyHtml("还没有结构化世界观", "可以让主智能体根据 世界观.md 整理世界观分区与设定条目。");
+  }
+  const sections = (section.sections || [])
+    .map((sec) => {
+      const items = (sec.items || [])
+        .map((item) => {
+          if (item && typeof item === "object") {
+            return `<li><b>${escapeHtml(item.name || "")}</b>${item.desc ? `：${escapeHtml(item.desc)}` : ""}</li>`;
+          }
+          return `<li>${escapeHtml(String(item))}</li>`;
+        })
+        .join("");
+      return `<section class="world-card"><h4>${escapeHtml(sec.title || "未命名分区")}</h4>${items ? `<ul class="world-list">${items}</ul>` : '<span class="muted">暂无条目</span>'}</section>`;
+    })
+    .join("");
+  const facts = (section.facts || [])
+    .map((fact) => `<span class="fact-item"><b>${escapeHtml(fact.key || "")}</b>：${escapeHtml(fact.value || "")}</span>`)
+    .join("");
+  return `
+    ${staleTip(section, "世界观.md")}
+    <div class="studio-meta">更新于 ${escapeHtml(section.updated_at || "—")}</div>
+    ${section.summary ? `<p class="world-summary">${escapeHtml(section.summary)}</p>` : ""}
+    ${sections ? `<div class="world-grid">${sections}</div>` : '<div class="studio-empty"><div class="studio-empty-title">还没有世界观分区</div></div>'}
+    ${facts ? `<h4 class="section-subtitle">关键事实</h4><div class="fact-row">${facts}</div>` : ""}
+  `;
+}
+
+function studioTimelineHtml(data) {
+  const section = data.timeline || {};
+  if (!section.available) {
+    return studioEmptyHtml("还没有结构化时间线", "可以让主智能体根据大纲与章节整理时间线事件。");
+  }
+  const names = studioCharacterNames(data);
+  const events = (section.events || [])
+    .map((event) => {
+      const chars = (event.characters || [])
+        .map((id) => `<span class="chip">${escapeHtml(names[id] || id)}</span>`)
+        .join("");
+      const chapterChip = event.chapter !== null && event.chapter !== undefined ? studioChapterChip(event.chapter, data) : "";
+      return `
+        <li class="timeline-item">
+          <div class="timeline-when">${escapeHtml(event.when || "")}${event.status ? `<span class="chip">${escapeHtml(event.status)}</span>` : ""}${chapterChip}</div>
+          <div class="timeline-title">${escapeHtml(event.title || "")}</div>
+          <div class="timeline-desc">${escapeHtml(event.description || "")}</div>
+          ${chars ? `<div class="timeline-chars">${chars}</div>` : ""}
+        </li>`;
+    })
+    .join("");
+  return `
+    ${staleTip(section, "大纲或章节正文")}
+    <div class="studio-meta">更新于 ${escapeHtml(section.updated_at || "—")} · ${(section.events || []).length} 个事件</div>
+    ${events ? `<ol class="timeline-list">${events}</ol>` : '<div class="studio-empty"><div class="studio-empty-title">还没有时间线事件</div></div>'}
+  `;
+}
+
+function studioForeshadowingHtml(data) {
+  const section = data.foreshadowing || {};
+  if (!section.available) {
+    return studioEmptyHtml("还没有结构化伏笔表", "可以让主智能体根据大纲与章节整理已埋伏笔和回收情况。");
+  }
+  const items = section.items || [];
+  const openCount = items.filter((item) => (item.status || "open") !== "resolved").length;
+  const cards = items
+    .map((item) => {
+      const resolved = (item.status || "open") === "resolved";
+      const flowParts = [];
+      if (item.planted_chapter !== null && item.planted_chapter !== undefined) flowParts.push(`第${item.planted_chapter}章 埋下`);
+      if (item.payoff_chapter !== null && item.payoff_chapter !== undefined) flowParts.push(`第${item.payoff_chapter}章 回收`);
+      return `
+        <article class="foreshadow-card">
+          <div class="foreshadow-head">
+            <span class="foreshadow-title">${escapeHtml(item.title || item.id || "未命名伏笔")}</span>
+            ${statusPill(resolved ? "resolved" : "open", resolved ? "已回收" : "待回收")}
+            ${flowParts.length ? `<span class="foreshadow-flow">${escapeHtml(flowParts.join(" → "))}</span>` : ""}
+          </div>
+          ${item.planted_quote ? `<blockquote class="foreshadow-quote">${escapeHtml(item.planted_quote)}</blockquote>` : ""}
+          ${item.note ? `<div class="character-field">${escapeHtml(item.note)}</div>` : ""}
+        </article>`;
+    })
+    .join("");
+  return `
+    ${staleTip(section, "大纲或章节正文")}
+    <div class="studio-meta">更新于 ${escapeHtml(section.updated_at || "—")} · 待回收 ${openCount} / 共 ${items.length}</div>
+    ${cards ? `<div class="foreshadow-list">${cards}</div>` : '<div class="studio-empty"><div class="studio-empty-title">还没有伏笔记录</div></div>'}
+  `;
+}
+
+function studioReviewHtml(data) {
+  const section = data.review || {};
+  if (!section.available) {
+    return studioEmptyHtml("还没有审稿报告", "可以让审稿子智能体检查书稿，生成带章节定位的问题清单。");
+  }
+  const summary = section.summary || {};
+  const stats = `
+    <div class="review-summary">
+      <span class="review-stat"><b>${formatNumber(summary.total || 0)}</b>问题总数</span>
+      <span class="review-stat"><b>${formatNumber(summary.open || 0)}</b>待处理</span>
+      <span class="review-stat"><b>${formatNumber(summary.fixed || 0)}</b>已修复</span>
+      <span class="review-stat"><b>${formatNumber(summary.errors || 0)}</b>错误</span>
+      <span class="review-stat"><b>${formatNumber(summary.warnings || 0)}</b>提醒</span>
+      <span class="review-stat"><b>${formatNumber(summary.suggestions || 0)}</b>建议</span>
+    </div>`;
+  const issues = (section.issues || [])
+    .map((issue) => {
+      const status = issue.status || "open";
+      const severity = issue.severity || "suggestion";
+      const chapterChip = issue.chapter !== null && issue.chapter !== undefined ? studioChapterChip(issue.chapter, data) : "";
+      return `
+        <article class="issue-card ${escapeHtml(status)}" data-issue-id="${escapeHtml(issue.id || "")}">
+          <div class="issue-head">
+            <span class="sev-tag ${escapeHtml(severity)}">${escapeHtml(SEVERITY_LABELS[severity] || severity)}</span>
+            ${statusPill(status, REVIEW_STATUS_LABELS[status] || status)}
+            <span class="issue-type">${escapeHtml(issue.type || "审稿问题")}</span>
+            ${issue.id ? `<span class="issue-id">${escapeHtml(issue.id)}</span>` : ""}
+            ${chapterChip}
+          </div>
+          ${issue.quote ? `<blockquote class="issue-quote">${escapeHtml(issue.quote)}</blockquote>` : ""}
+          ${issue.description ? `<p class="issue-desc">${escapeHtml(issue.description)}</p>` : ""}
+          ${issue.suggestion ? `<p class="issue-suggestion">建议：${escapeHtml(issue.suggestion)}</p>` : ""}
+          ${issue.resolved_at ? `<div class="studio-meta">修复于 ${escapeHtml(issue.resolved_at)}</div>` : ""}
+        </article>`;
+    })
+    .join("");
+  return `
+    ${staleTip(section, "章节正文")}
+    <div class="studio-meta">${section.by ? `${escapeHtml(section.by)} · ` : ""}生成于 ${escapeHtml(section.updated_at || "—")}</div>
+    ${stats}
+    ${issues ? `<div class="review-issues">${issues}</div>` : '<div class="studio-empty"><div class="studio-empty-title">审稿没有发现问题</div></div>'}
+  `;
+}
 
 function renderCustom(body) {
   body.innerHTML = `

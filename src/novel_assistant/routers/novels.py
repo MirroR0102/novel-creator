@@ -52,6 +52,7 @@ from novel_assistant.orchestrator import (
     start_chat_turn_in_background,
 )
 from novel_assistant.stream_bus import stream_key
+from novel_assistant.studio import build_studio
 from novel_assistant.schemas import (
     ChapterContentUpdate,
     ChapterContinueResponse,
@@ -342,6 +343,22 @@ def get_shared(
     except WorkspaceError as exc:
         _raise_workspace(exc)
     raise HTTPException(status_code=500, detail="无法读取共享资料")
+
+
+@router.get("/{novel_id}/studio")
+def get_studio(
+    novel_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """工作台与设定中心：汇总章节、写作卡、最近改动、人物/世界观/时间线/伏笔与审稿问题。"""
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        return build_studio(_folder(request, current_user, novel))
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    raise HTTPException(status_code=500, detail="无法读取工作台数据")
 
 
 @router.get("/{novel_id}/files/history", response_model=NovelFileHistoryList)
