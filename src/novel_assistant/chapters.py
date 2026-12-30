@@ -26,6 +26,7 @@ from novel_assistant.workspace import (
 
 SETTINGS_FILE = "写作设置.json"
 TOC_NAME = "目录.md"
+CARD_SUFFIX = ".card.json"
 MAX_TARGET_WORDS = 10_000_000
 MAX_CHAPTER_BYTES = 2 * 1024 * 1024
 
@@ -173,6 +174,12 @@ def _chapter_item(path: Path) -> dict:
     }
 
 
+def _load_cards(folder: Path) -> list[dict]:
+    from novel_assistant.chapter_cards import load_cards
+
+    return load_cards(folder)
+
+
 def list_chapters(folder: Path) -> dict:
     ensure_novel_alive(folder)
     chapter_dir = folder / CHAPTER_DIR
@@ -186,8 +193,23 @@ def list_chapters(folder: Path) -> dict:
     numbers = [item["number"] for item in items if item["number"] is not None]
     next_number = (max(numbers) if numbers else 0) + 1
     total_words = sum(item["words"] for item in items)
+
+    cards = _load_cards(folder)
+    by_filename: dict[str, dict] = {}
+    by_number: dict[int, dict] = {}
+    for card in cards:
+        filename = str(card.get("filename") or "")
+        if filename:
+            by_filename[filename] = card
+        number = card.get("chapter")
+        if isinstance(number, int) and not isinstance(number, bool):
+            by_number[number] = card
+    for item in items:
+        item["card"] = by_filename.get(item["path"]) or by_number.get(item["number"])
+
     return {
         "chapters": items,
+        "cards": cards,
         "count": len(items),
         "total_words": total_words,
         "target_words": _read_settings(folder)["target_words"],
@@ -196,7 +218,8 @@ def list_chapters(folder: Path) -> dict:
     }
 
 
-def save_chapter_content(folder: Path, relative: str, content: str, base_mtime: float | None = None) -> dict:
+def save_chapter_content(folder: Path, relative: str, content: str, base_mtime: float | None = None,
+                         base_content: str | None = None) -> dict:
     """手动编辑已有章节并写回原文件，返回更新后的章节与全书统计。"""
     ensure_novel_alive(folder)
     _check_chapter_content(content)
@@ -209,6 +232,8 @@ def save_chapter_content(folder: Path, relative: str, content: str, base_mtime: 
             raise ChapterConflictError("「分章节写作」智能体正在生成中，请等它完成后再保存")
         _ensure_base_mtime(path, base_mtime, "编辑")
         existing = path.read_text(encoding="utf-8", errors="replace")
+        if base_content is not None and existing != base_content:
+            raise ChapterConflictError("正文已更新，请保留草稿并刷新后重新修改")
         if existing != content:
             note = snapshot_before_overwrite(folder, safe, existing, "manual")
             atomic_write_text(path, content)

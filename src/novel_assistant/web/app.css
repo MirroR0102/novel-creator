@@ -576,8 +576,14 @@ label.btn { display: inline-flex; align-items: center; cursor: pointer; }
 .history-modal .history-preview { max-height: 52vh; overflow: auto; }
 
 /* 章节在线编辑 */
+.rewrite-panel { margin-top: 20px; padding: 16px; border: 1px solid var(--line); border-radius: 9px; }
+.rewrite-panel > textarea { width: 100%; min-height: 70px; margin-bottom: 12px; }
+.rewrite-comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.rewrite-comparison[hidden] { display: none; }
+.rewrite-comparison pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; padding: 12px; border: 1px solid var(--line); max-height: 440px; overflow: auto; }
+@media (max-width: 700px) { .rewrite-comparison { grid-template-columns: 1fr; } }
 .chapter-editor { display: flex; flex-direction: column; gap: 10px; }
-.chapter-editor textarea { min-height: 58vh; font-family: var(--serif); font-size: 16px; line-height: 1.85; resize: vertical; }
+.chapter-editor > textarea { min-height: 58vh; font-family: var(--serif); font-size: 16px; line-height: 1.85; resize: vertical; }
 .chapter-editor-meta { display: flex; flex-flow: row wrap; gap: 6px 14px; font-size: 13px; }
 
 /* 自建子智能体与设置页 */

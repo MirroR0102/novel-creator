@@ -109,8 +109,13 @@ def _safe_relative_path(relative: str) -> Path:
     path = Path(cleaned)
     if path.as_posix() in SHARED_FILES:
         return path
-    if path.parts[0] == CHAPTER_DIR and len(path.parts) == 2 and path.suffix == ".md":
-        return path
+    if path.parts[0] == CHAPTER_DIR and len(path.parts) == 2:
+        if path.suffix == ".md":
+            return path
+        import re
+
+        if re.fullmatch(r"第[1-9][0-9]{0,6}章\.card\.json", path.name):
+            return path
     raise WorkspaceError("只能读写共享资料或章节文件")
 
 
@@ -232,6 +237,14 @@ def load_registry(folder: Path) -> dict:
 
 def read_text(folder: Path, relative: str) -> str:
     path = folder / _safe_relative_path(relative)
+    if path.name.endswith(".card.json"):
+        from novel_assistant.chapter_cards import load_card
+
+        number = int(path.name[1:].split("章", 1)[0])
+        card = load_card(folder, number)
+        if card is None:
+            raise WorkspaceError("章节卡不存在")
+        return json.dumps(card, ensure_ascii=False, indent=2)
     if not path.exists():
         raise WorkspaceError("文件不存在")
     return path.read_text(encoding="utf-8")
@@ -309,6 +322,8 @@ def write_shared_file(
     """
     ensure_novel_alive(folder)
     safe = _safe_relative_path(relative)
+    if safe.name.endswith(".card.json"):
+        raise WorkspaceError("章节卡只能通过章节卡任务保存")
     if safe.as_posix() in {CHANGELOG_FILE, REGISTRY_FILE}:
         raise WorkspaceError("改动记录和登记表不能通过该接口直接覆盖")
     with file_lock(folder, safe):
@@ -404,6 +419,10 @@ def read_for_agent(folder: Path, reader: str) -> dict:
     if chapter_dir.exists():
         for path in sorted(chapter_dir.glob("*.md")):
             files[f"{CHAPTER_DIR}/{path.name}"] = path.read_text(encoding="utf-8")
+    from novel_assistant.chapter_cards import load_cards
+
+    for card in load_cards(folder):
+        files[f"{CHAPTER_DIR}/第{card['chapter']}章.card.json"] = json.dumps(card, ensure_ascii=False)
     return {
         "reader": reader,
         "files": files,

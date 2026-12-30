@@ -258,6 +258,10 @@ class CustomAgentCreate(BaseModel):
         return _require_text(value, "提示词")
 
 
+class ChapterCardAction(BaseModel):
+    revision: str = Field(min_length=64, max_length=64, pattern="^[a-f0-9]+$")
+
+
 class ChapterItem(BaseModel):
     name: str
     path: str
@@ -266,10 +270,12 @@ class ChapterItem(BaseModel):
     words: int
     updated_at: str
     mtime: float = 0.0
+    card: dict | None = None
 
 
 class ChapterListPublic(BaseModel):
     chapters: list[ChapterItem]
+    cards: list[dict] = Field(default_factory=list)
     count: int
     total_words: int
     target_words: int = 0
@@ -291,6 +297,17 @@ class ChapterContentUpdate(BaseModel):
     path: str = Field(min_length=1, max_length=300)
     content: str = Field(max_length=2_000_000)
     base_mtime: float | None = None
+    base_content: str | None = Field(default=None, max_length=2_000_000)
+
+
+class ChapterRewriteRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=300)
+    content: str = Field(max_length=2_000_000)
+    original: str = Field(max_length=2_000_000)
+    base_mtime: float = Field(gt=0, allow_inf_nan=False)
+    start: int = Field(ge=0, strict=True)
+    end: int = Field(gt=0, strict=True)
+    instruction: str = Field(min_length=1, max_length=2000)
 
 
 class ChapterSaveResponse(BaseModel):

@@ -54,10 +54,12 @@ from novel_assistant.orchestrator import (
 from novel_assistant.stream_bus import stream_key
 from novel_assistant.studio import build_studio
 from novel_assistant.schemas import (
+    ChapterCardAction,
     ChapterContentUpdate,
     ChapterContinueResponse,
     ChapterHistoryList,
     ChapterListPublic,
+    ChapterRewriteRequest,
     ChapterRestoreRequest,
     ChapterRestoreResponse,
     ChapterSaveResponse,
@@ -188,6 +190,7 @@ def _start_turn(
     folder: Path,
     agent_id: str,
     message: str,
+    card_task: dict | None = None,
 ) -> str:
     """接收一轮生成：写入用户消息、打开事件通道并启动后台线程。"""
     turn_id = prepare_chat_turn(
@@ -210,6 +213,7 @@ def _start_turn(
         fernet=request.app.state.fernet,
         user_id=current_user.id,
         on_event=lambda event: broker.publish(key, event),
+        card_task=card_task,
     )
     return turn_id
 
@@ -704,6 +708,30 @@ def update_chapter_settings(
     raise HTTPException(status_code=500, detail="无法保存写作设置")
 
 
+@router.post("/{novel_id}/chapters/rewrite", status_code=status.HTTP_202_ACCEPTED)
+def rewrite_chapter_selection(
+    novel_id: str,
+    payload: ChapterRewriteRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    from novel_assistant.chapter_rewrite import preflight
+
+    novel = _owned_novel(novel_id, current_user, db)
+    folder = _folder(request, current_user, novel)
+    try:
+        task = preflight(folder, payload)
+        turn_id = _start_turn(request, current_user, db, folder, "review", "编辑器选区改稿", card_task=task)
+    except (ChatBusyError, ChapterConflictError) as exc:
+        raise HTTPException(status_code=409, detail=exc.message) from None
+    except LlmError as exc:
+        _raise_llm(exc)
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    return {"agent_id": "review", "turn_id": turn_id, "accepted": True, "status": "running"}
+
+
 @router.put("/{novel_id}/chapters/content", response_model=ChapterSaveResponse)
 def update_chapter_content(
     novel_id: str,
@@ -720,6 +748,7 @@ def update_chapter_content(
             payload.path,
             payload.content,
             payload.base_mtime,
+            payload.base_content,
         )
     except ChapterConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message) from None
@@ -800,6 +829,8 @@ def continue_next_chapter(
     folder = _folder(request, current_user, novel)
     try:
         info = list_chapters(folder)
+        if any(card["chapter"] == info["next_number"] for card in info.get("cards", [])):
+            raise ChatBusyError("下一章已有写作卡，请在章节页确认卡片后开始写作")
         message = next_chapter_prompt(info)
         turn_id = _start_turn(request, current_user, db, folder, "chapters", message)
     except ChatBusyError as exc:
@@ -820,6 +851,59 @@ def continue_next_chapter(
         filename=f"章节/{chapter}.md",
         message=message,
     )
+
+
+@router.post("/{novel_id}/studio/chapters/{chapter_num}/card", status_code=status.HTTP_202_ACCEPTED)
+def generate_chapter_card(
+    novel_id: str,
+    chapter_num: int,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    return _chapter_card_turn(novel_id, chapter_num, "generate", "", request, current_user, db)
+
+
+@router.post("/{novel_id}/studio/chapters/{chapter_num}/card/{action}", status_code=status.HTTP_202_ACCEPTED)
+def chapter_card_action(
+    novel_id: str,
+    chapter_num: int,
+    action: str,
+    payload: ChapterCardAction,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    return _chapter_card_turn(novel_id, chapter_num, action, payload.revision, request, current_user, db)
+
+
+def _chapter_card_turn(
+    novel_id: str,
+    number: int,
+    action: str,
+    revision: str,
+    request: Request,
+    current_user: User,
+    db: Session,
+) -> dict:
+    from novel_assistant.chapter_cards import CardConflictError, task_preflight
+
+    novel = _owned_novel(novel_id, current_user, db)
+    folder = _folder(request, current_user, novel)
+    try:
+        if load_status(folder, "chapters").get("status") == "running":
+            raise ChatBusyError()
+        task = task_preflight(folder, number, action, revision)
+        labels = {"generate": "生成写作卡", "write": "确认章节卡并开始写作", "backfill": "回填实际结果"}
+        message = f"第{number}章：{labels[action]}"
+        turn_id = _start_turn(request, current_user, db, folder, "chapters", message, card_task=task)
+    except (ChatBusyError, CardConflictError) as exc:
+        raise HTTPException(status_code=409, detail=exc.message) from None
+    except LlmError as exc:
+        _raise_llm(exc)
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    return {"agent_id": "chapters", "turn_id": turn_id, "accepted": True, "status": "running", "message": message}
 
 
 @router.post("/{novel_id}/import", response_model=NovelFilePublic)

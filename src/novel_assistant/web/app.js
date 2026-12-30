@@ -1701,6 +1701,61 @@ function encodePath(path) {
   return String(path || "").split("/").map(encodeURIComponent).join("/");
 }
 
+async function startChapterCardTask(number, action, revision = "") {
+  const novelId = state.novel.id;
+  const suffix = action === "generate" ? "" : `/${action}`;
+  const result = await api(`/api/novels/${novelId}/studio/chapters/${number}/card${suffix}`, {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: action === "generate" ? undefined : JSON.stringify({ revision }),
+  });
+  const agentId = "chapters";
+  const key = chatKey(novelId, agentId);
+  state.agentId = agentId;
+  state.view = "chat";
+  state.chapterPath = "";
+  state.pendingChats[key] = { novelId, agentId, message: result.message || "", turnId: result.turn_id,
+    progress: "正在处理章节卡…", notice: "", streamText: "" };
+  await renderShell();
+  openChatStream(novelId, agentId, key);
+  ensurePolling();
+}
+
+function chapterCardHtml(card) {
+  const labels = { planned: "待确认", confirmed: "已确认，待写作", draft: "初稿（未审稿）",
+    backfill_pending: "正文已保存，待回填", backfill_failed: "回填失败，可重试", reviewed: "已审稿" };
+  const line = (label, value) => `<p><b>${label}：</b>${escapeHtml(Array.isArray(value) ? value.join("；") : String(value || "暂无"))}</p>`;
+  const actual = card.backfill;
+  return `<section class="progress-card chapter-writing-card">
+    <h3>第${card.chapter}章写作卡 · ${escapeHtml(card.title)}</h3>
+    <p>${escapeHtml(labels[card.status] || card.status)}${card.stale ? " · 正文已变化，请重新回填" : ""}</p>
+    <h4>${card.plan_source === "retrospective" ? "已有正文后的对照计划" : "写前计划"}</h4>${line("目标字数", card.target_words)}${line("目标", card.goal)}${line("冲突", card.conflict)}
+    ${line("人物", card.characters)}${line("伏笔", card.foreshadowing)}${line("关键场景", card.scenes)}
+    <h4>正文实际结果</h4>${actual ? line("摘要", actual.summary) + line("冲突结果", actual.conflict_outcome)
+      + line("伏笔回收", actual.foreshadowing_outcome) + line("实际字数", actual.words) : '<p class="muted">尚未回填</p>'}
+    ${card.error ? `<p class="error">${escapeHtml(card.error)}</p>` : ""}
+    <button class="btn secondary" type="button" data-card-action="${escapeHtml(card.revision || "")}" data-card-number="${card.chapter}">操作章节卡</button>
+  </section>`;
+}
+
+function bindChapterCards(root, cards, chapters) {
+  root.querySelectorAll("[data-card-action]").forEach((btn) => {
+    const card = cards.find((item) => item.chapter === Number(btn.dataset.cardNumber));
+    if (!card) return;
+    const exists = chapters.some((item) => item.path === card.filename);
+    btn.textContent = exists ? "回填实际结果 / 重试" : "确认卡片后开始写作";
+    btn.addEventListener("click", async () => {
+      const action = exists ? "backfill" : "write";
+      if (!await confirmDialog({ title: exists ? "回填实际结果 / 重试" : "确认卡片后开始写作",
+        message: exists ? "AI 将依据当前正文更新实际摘要、冲突结果和伏笔回收，保留写前计划。" : "确认以上写前计划？确认后将按卡片写作，并自动回填实际结果。",
+        confirmText: exists ? "回填实际结果 / 重试" : "确认并开始写作", cancelText: "取消" })) return;
+      btn.disabled = true;
+      try { await startChapterCardTask(card.chapter, action, card.revision); }
+      catch (err) { btn.disabled = false; setError(err.message); }
+    });
+  });
+}
+
 async function renderChapters(main) {
   const info = await api(`/api/novels/${state.novel.id}/chapters`, { headers: authHeaders() });
   if (!main.isConnected) return;
@@ -1717,7 +1772,7 @@ async function renderChapters(main) {
     }
     return;
   }
-  actions.innerHTML = `<button class="btn" id="continue-next" type="button">续写${escapeHtml(info.next_title)}</button>`;
+  actions.innerHTML = `<button class="btn" id="continue-next" type="button">续写${escapeHtml(info.next_title)}</button><button class="btn secondary" id="generate-card" type="button">生成第${info.next_number}章写作卡</button>`;
   const target = info.target_words || 0;
   const percent = target > 0 ? Math.min(100, Math.round((info.total_words / target) * 100)) : 0;
   const progressText = target > 0
@@ -1747,6 +1802,7 @@ async function renderChapters(main) {
         <span>章节 · 共 ${info.count} 章</span>
         <span class="muted">由「分章节写作」智能体按大纲续写，写完后回到这里查看。</span>
       </div>
+      <section id="chapter-cards">${(info.cards || []).map(chapterCardHtml).join("")}</section>
       <div class="chapter-list" id="chapter-list"></div>
     </div>
   `;
@@ -1794,6 +1850,19 @@ async function renderChapters(main) {
       setError(err.message);
     }
   });
+  bindChapterCards(body, info.cards || [], info.chapters);
+  const generateBtn = actions.querySelector("#generate-card");
+  generateBtn.addEventListener("click", async () => {
+    const existing = (info.cards || []).find((card) => card.chapter === info.next_number);
+    if (existing) {
+      body.querySelector("#chapter-cards").scrollIntoView({ behavior: "smooth" });
+      showToast("写作卡已存在，请查看并确认计划");
+      return;
+    }
+    generateBtn.disabled = true;
+    try { await startChapterCardTask(info.next_number, "generate"); }
+    catch (err) { generateBtn.disabled = false; setError(err.message); }
+  });
   const continueBtn = actions.querySelector("#continue-next");
   continueBtn.addEventListener("click", async () => {
     continueBtn.disabled = true;
@@ -1839,6 +1908,8 @@ async function renderChapterReader(body, info, path) {
           <button class="btn" id="edit-chapter" type="button" disabled>编辑</button>
         </div>
       </div>
+      <div id="reader-card">${chapter && chapter.card ? chapterCardHtml(chapter.card) : ""}</div>
+      ${chapter && !chapter.card && chapter.number ? '<button class="btn secondary" id="reader-generate-card" type="button">为本章生成对照卡，再回填实际结果</button>' : ""}
       <article class="file-article md-body" id="chapter-reader">正在读取…</article>
     </div>
   `;
@@ -1857,6 +1928,13 @@ async function renderChapterReader(body, info, path) {
     downloadBtn.disabled = true;
     return;
   }
+  bindChapterCards(body, info.cards || [], info.chapters || []);
+  const readerGenerate = body.querySelector("#reader-generate-card");
+  if (readerGenerate) readerGenerate.addEventListener("click", async () => {
+    readerGenerate.disabled = true;
+    try { await startChapterCardTask(chapter.number, "generate"); }
+    catch (err) { readerGenerate.disabled = false; setError(err.message); }
+  });
   downloadBtn.addEventListener("click", () => downloadChapter(chapter));
   historyBtn.disabled = false;
   historyBtn.addEventListener("click", async () => {
@@ -2096,6 +2174,21 @@ function renderChapterEditor(body, info, path) {
       </div>
       <div class="chapter-editor">
         <textarea id="chapter-editor" spellcheck="false" placeholder="章节正文…"></textarea>
+        <section class="rewrite-panel">
+          <p class="muted">在正文中选中文字，再输入改稿要求。采纳只修改草稿，保存后进入既有版本历史。</p>
+          <textarea id="rewrite-instruction" maxlength="2000" rows="2" placeholder="例如：保留情节，加强动作描写"></textarea>
+          <div class="row">
+            <button class="btn secondary" id="rewrite-start" type="button">改写选区</button>
+            <button class="btn secondary" id="rewrite-stop" type="button" disabled>停止生成</button>
+            <button class="btn secondary" id="rewrite-discard" type="button">放弃建议</button>
+            <button class="btn" id="rewrite-accept" type="button" disabled>采纳到草稿</button>
+          </div>
+          <p id="rewrite-status" role="status"></p>
+          <div class="rewrite-comparison" hidden>
+            <section><h4>原文</h4><pre id="rewrite-original"></pre></section>
+            <section><h4>改稿建议</h4><pre id="rewrite-result"></pre></section>
+          </div>
+        </section>
         <div class="chapter-editor-meta muted">
           <span id="editor-words"></span>
           <span>修改会直接写回 ${escapeHtml(chapter.name)}.md，保存后字数与进度自动更新。</span>
@@ -2111,6 +2204,7 @@ function renderChapterEditor(body, info, path) {
     wordsNode.textContent = `当前 ${formatNumber(countDraftWords(editor.value))} 字`;
   };
   editor.value = state.chapterDraft;
+  bindSelectionRewrite(body, editor, path, saveBtn, updateWords);
   updateWords();
   editor.addEventListener("input", () => {
     state.chapterDraft = editor.value;
@@ -2125,22 +2219,176 @@ function renderChapterEditor(body, info, path) {
   saveBtn.addEventListener("click", async () => {
     setError("");
     saveBtn.disabled = true;
+    editor.disabled = true;
+    body.querySelector("#rewrite-start").disabled = true;
+    const savingNovel = state.novel.id;
     try {
-      const result = await api(`/api/novels/${state.novel.id}/chapters/content`, {
+      const result = await api(`/api/novels/${savingNovel}/chapters/content`, {
         method: "PUT",
         headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           path,
           content: editor.value,
           base_mtime: state.chapterMtime,
+          base_content: state.chapterOriginal,
         }),
       });
+      if (!editor.isConnected || state.novel?.id !== savingNovel || state.chapterPath !== path) return;
       resetChapterEdit();
       await renderShell();
       showToast(`已保存，共 ${formatNumber(result.chapter.words)} 字`);
     } catch (err) {
+      if (!editor.isConnected || state.novel?.id !== savingNovel || state.chapterPath !== path) return;
       saveBtn.disabled = false;
+      editor.disabled = false;
+      body.querySelector("#rewrite-start").disabled = false;
       setError(err.message);
+    }
+  });
+}
+
+async function watchRewriteStream(base, signal, onEvent) {
+  const response = await fetch(`${base}/chat/review/stream`, { headers: authHeaders(), signal });
+  if (!response.ok || !response.body) return;
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+      let boundary;
+      while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+        const event = parseSseChunk(buffer.slice(0, boundary));
+        buffer = buffer.slice(boundary + 2);
+        if (event) onEvent(event);
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+function bindSelectionRewrite(body, editor, path, saveBtn, updateWords) {
+  const base = `/api/novels/${state.novel.id}`;
+  const novelId = state.novel.id;
+  const startBtn = body.querySelector("#rewrite-start");
+  const stopBtn = body.querySelector("#rewrite-stop");
+  const acceptBtn = body.querySelector("#rewrite-accept");
+  const status = body.querySelector("#rewrite-status");
+  const comparison = body.querySelector(".rewrite-comparison");
+  let revision = 0;
+  let suggestion = null;
+  let running = false;
+  let turnId = "";
+  const current = () => editor.isConnected && state.novel?.id === novelId && state.chapterPath === path && state.chapterEditing;
+  const invalidate = () => { revision++; suggestion = null; acceptBtn.disabled = true; };
+  editor.addEventListener("input", invalidate);
+  editor.addEventListener("select", () => {
+    if (suggestion && (editor.selectionStart !== suggestion.start || editor.selectionEnd !== suggestion.end)) {
+      invalidate();
+      status.textContent = "选区已变化，请重新生成建议。";
+    }
+  });
+  body.querySelector("#rewrite-discard").addEventListener("click", () => {
+    invalidate();
+    comparison.hidden = true;
+    status.textContent = "已放弃建议，正文未变。";
+  });
+  stopBtn.addEventListener("click", async () => {
+    if (!turnId) return;
+    stopBtn.disabled = true;
+    try {
+      await api(`${base}/chat/review/stop`, {
+        method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ turn_id: turnId }),
+      });
+    } catch (err) { if (current()) status.textContent = err.message; }
+  });
+  acceptBtn.addEventListener("click", () => {
+    if (editor.disabled) return;
+    const item = suggestion;
+    if (!current() || !item || item.revision !== revision || editor.value !== item.draft ||
+        editor.selectionStart !== item.start || editor.selectionEnd !== item.end) {
+      invalidate();
+      status.textContent = "正文或选区已变化，请重新生成建议。";
+      return;
+    }
+    editor.value = item.draft.slice(0, item.start) + item.replacement + item.draft.slice(item.end);
+    state.chapterDraft = editor.value;
+    invalidate();
+    comparison.hidden = true;
+    updateWords();
+    status.textContent = "已仅替换所选段落；请保存修改。";
+  });
+  startBtn.addEventListener("click", async () => {
+    if (running || !current()) return;
+    const start = editor.selectionStart;
+    const end = editor.selectionEnd;
+    const draft = editor.value;
+    const instruction = body.querySelector("#rewrite-instruction").value.trim();
+    if (!instruction || !draft.slice(start, end).trim() || Array.from(draft.slice(start, end)).length > 12000) {
+      status.textContent = "请选择 1 至 12000 字正文，并输入改稿要求。";
+      return;
+    }
+    invalidate();
+    const capturedRevision = revision;
+    running = true;
+    startBtn.disabled = saveBtn.disabled = true;
+    comparison.hidden = true;
+    status.textContent = "正在提交改稿任务…";
+    const controller = new AbortController();
+    let monitor;
+    try {
+      const task = await api(`${base}/chapters/rewrite`, {
+        method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ path, content: draft, original: state.chapterOriginal,
+          base_mtime: state.chapterMtime, start: Array.from(draft.slice(0, start)).length,
+          end: Array.from(draft.slice(0, end)).length, instruction }),
+      });
+      turnId = task.turn_id;
+      if (!current()) return;
+      stopBtn.disabled = false;
+      monitor = setInterval(() => { if (!current()) controller.abort(); }, 500);
+      watchRewriteStream(base, controller.signal, (event) => {
+        if (current() && event.type === "progress") status.textContent = event.text;
+      }).catch(() => {});
+      const deadline = Date.now() + 30 * 60 * 1000;
+      while (current() && Date.now() < deadline) {
+        const history = await api(`${base}/chat/review`, { headers: authHeaders() });
+        if (!current()) return;
+        const final = history.messages.find((message) => message.turn_id === turnId && message.kind === "final" && message.role === "assistant");
+        if (final) {
+          const result = JSON.parse(final.content);
+          if (revision !== capturedRevision || editor.value !== draft || editor.selectionStart !== start || editor.selectionEnd !== end) {
+            status.textContent = "正文或选区已变化，旧建议不会被采纳；请重新生成。";
+            return;
+          }
+          suggestion = { start, end, draft, replacement: result.replacement, revision };
+          body.querySelector("#rewrite-original").textContent = draft.slice(start, end);
+          body.querySelector("#rewrite-result").textContent = result.replacement;
+          comparison.hidden = false;
+          acceptBtn.disabled = false;
+          status.textContent = "请对比原文与改稿，可采纳或放弃。";
+          return;
+        }
+        if (history.turn_id !== turnId || history.status !== "running") {
+          throw new Error(history.error || "生成已停止或中断，正文未变，可重试。");
+        }
+        status.textContent = history.progress || "正在生成改稿建议…";
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+      }
+      if (current()) throw new Error("等待超时，正文未变，请稍后重试。");
+    } catch (err) {
+      if (current()) status.textContent = `${err.message} 正文已保留，可重试。`;
+    } finally {
+      clearInterval(monitor);
+      controller.abort();
+      running = false;
+      turnId = "";
+      if (current()) { startBtn.disabled = saveBtn.disabled = false; stopBtn.disabled = true; }
     }
   });
 }
@@ -2813,6 +3061,7 @@ function paintWorkbench(body, data) {
         <section class="wb-section">
           <div class="section-head"><h3>章节看板</h3><span class="muted">已写 ${formatNumber(counts.chapter_count || 0)} 章 · 待写 ${formatNumber(counts.planned_count || 0)} 章</span></div>
           <div class="wb-chapter-list">${chapterHtml}</div>
+          <div class="wb-writing-cards">${chapters.filter((entry) => entry.card).map((entry) => chapterCardHtml(entry.card)).join("")}</div>
         </section>
         <aside class="wb-side">
           <section class="wb-section wb-side-card">
@@ -2831,6 +3080,7 @@ function paintWorkbench(body, data) {
     </div>
   `;
 
+  bindChapterCards(body, chapters.filter((entry) => entry.card).map((entry) => entry.card), chapters.filter((entry) => entry.has_file));
   body.querySelectorAll("[data-stage]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const stage = pipeline.find((item) => item.id === btn.dataset.stage);

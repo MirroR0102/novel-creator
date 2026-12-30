@@ -237,6 +237,11 @@ def _find_agent(registry: dict, agent_id: str) -> dict[str, Any] | None:
         return registry.get("main")
     for item in registry.get("agents") or []:
         if item.get("id") == agent_id:
+            if agent_id == "chapters":
+                from novel_assistant.prompts import BUILTIN_AGENTS
+
+                current = next(agent for agent in BUILTIN_AGENTS if agent["id"] == "chapters")
+                return {**item, "prompt": item["prompt"] + "\n\n" + current["prompt"]}
             return item
     return None
 
@@ -293,7 +298,7 @@ def run_sub_agent(
             f"{agent['prompt']}\n\n"
             "你必须只输出 JSON，不要输出其他文字。格式为："
             '{"reply":"给用户看的回复","writes":[{"path":"人物设定.md","content":"完整新内容","summary":"改了什么"}]}。'
-            "如果不需要改文件，writes 用空数组。path 只能是 大纲.md、世界观.md、人物设定.md 或 章节/某章.md。\n\n"
+            "如果不需要改文件，writes 用空数组。path 只能是 大纲.md、世界观.md、人物设定.md 或 章节/某章.md。章节卡只能到章节页生成、确认和回填，禁止通过 writes 写卡片。\n\n"
             f"{history_section}"
             f"共享资料：\n{context}\n\n用户说：{message}"
         )
@@ -629,6 +634,7 @@ def execute_chat_turn(
     fernet,
     user_id: str,
     on_event=None,
+    card_task: dict | None = None,
 ) -> dict[str, Any]:
     """执行已经接收的这一轮生成。失败时保留用户消息和已写出的中间回复，并记录失败原因。
 
@@ -684,7 +690,29 @@ def execute_chat_turn(
         agent = _find_agent(registry, agent_id)
         if agent is None:
             raise LlmError("invalid_agent", "找不到这个智能体")
-        if agent_id == "main":
+        if card_task is not None:
+            if card_task.get("kind") == "rewrite":
+                from novel_assistant.chapter_rewrite import execute_task
+            else:
+                from novel_assistant.chapter_cards import execute_task
+
+            context, _ = _context_plan(folder, agent["name"], db, user_id)
+
+            def complete_card(messages):
+                def touch(_piece):
+                    if time.monotonic() - last_touch["at"] >= STATUS_TOUCH_INTERVAL_SECONDS:
+                        on_progress(progress_state["text"])
+
+                return complete_for_user(
+                    db, fernet, user_id, messages, on_delta=touch, should_stop=should_stop
+                )
+
+            reply = execute_task(
+                folder, card_task, complete_card, context, on_progress, should_stop,
+                agent_prompt=agent["prompt"],
+            )
+            result = {"agent_id": agent_id, "reply": reply, "invoked_agents": [agent_id]}
+        elif agent_id == "main":
             result = run_main_agent(
                 folder=folder,
                 message=message,
@@ -721,7 +749,7 @@ def execute_chat_turn(
         emit({"type": "cancelled", "turn_id": turn_id, "agent_id": agent_id})
         return {"agent_id": agent_id, "reply": note, "invoked_agents": [], "cancelled": True, "turn_id": turn_id}
     except Exception as exc:
-        error_text = exc.message if isinstance(exc, LlmError) else "生成失败，请稍后重试"
+        error_text = exc.message if isinstance(exc, (LlmError, WorkspaceError)) else "生成失败，请稍后重试"
         try:
             save_status(folder, agent_id, status="error", progress="", turn_id=turn_id, error=error_text)
         except (WorkspaceError, OSError):
@@ -733,7 +761,8 @@ def execute_chat_turn(
     result["turn_id"] = turn_id
     emit({"type": "done", "turn_id": turn_id, "agent_id": agent_id, "reply": result["reply"]})
     # 回复已经推给页面，这里再更新滚动摘要；多一次调用只发生在旧对话滑出最近窗口时。
-    _refresh_memory(folder, agent_id, str(agent.get("name") or agent_id), db, fernet, user_id)
+    if not card_task or card_task.get("kind") != "rewrite":
+        _refresh_memory(folder, agent_id, str(agent.get("name") or agent_id), db, fernet, user_id)
     return result
 
 
@@ -747,6 +776,7 @@ def run_chat_turn_in_background(
     fernet,
     user_id: str,
     on_event=None,
+    card_task: dict | None = None,
 ) -> None:
     """在后台线程里执行这一轮。使用独立的数据库会话，失败原因写入状态文件供页面轮询。"""
     db = session_factory()
@@ -770,10 +800,11 @@ def run_chat_turn_in_background(
             fernet=fernet,
             user_id=user_id,
             on_event=forward if on_event is not None else None,
+            card_task=card_task,
         )
     except Exception as exc:  # noqa: BLE001  失败原因已写入状态文件
         logger.info("后台生成结束但未成功：%s", exc)
-        error_text = exc.message if isinstance(exc, LlmError) else "生成失败，请稍后重试"
+        error_text = exc.message if isinstance(exc, (LlmError, WorkspaceError)) else "生成失败，请稍后重试"
         try:
             from novel_assistant.conversations import load_status
 

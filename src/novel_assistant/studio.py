@@ -84,19 +84,9 @@ def _is_stale(structured_mtime: float, source_mtime: float) -> bool:
 
 
 def _load_cards(folder: Path) -> list[dict]:
-    chapter_dir = folder / CHAPTER_DIR
-    if not chapter_dir.is_dir():
-        return []
-    cards: list[dict] = []
-    for path in sorted(chapter_dir.glob(f"*{CARD_SUFFIX}")):
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if isinstance(payload, dict):
-            cards.append(payload)
-    cards.sort(key=lambda item: (not isinstance(item.get("chapter"), int), item.get("chapter") or 0))
-    return cards
+    from novel_assistant.chapter_cards import load_cards
+
+    return load_cards(folder)
 
 
 def _merge_chapters(info: dict, cards: list[dict]) -> list[dict]:
