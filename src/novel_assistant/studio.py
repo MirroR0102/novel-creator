@@ -107,7 +107,11 @@ def _merge_chapters(info: dict, cards: list[dict]) -> list[dict]:
         card = by_filename.get(chapter["path"]) or by_number.get(chapter.get("number"))
         entry = dict(chapter)
         entry["card"] = card
-        entry["status"] = str((card or {}).get("status") or "written")
+        status = str((card or {}).get("status") or "written")
+        # 已有正文但卡片还停在计划状态（例如用户直接手写），按初稿展示。
+        if card and status in {"planned", "confirmed"}:
+            status = "draft"
+        entry["status"] = status
         entry["has_file"] = True
         entries.append(entry)
 

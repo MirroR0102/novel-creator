@@ -20,9 +20,13 @@ logger = logging.getLogger(__name__)
 # 保存后稍等片刻再开始核对，把连续保存合并成一次；模型失败后的重试间隔。
 DEBOUNCE_SECONDS = 2.5
 RETRY_DELAY_SECONDS = 1.5
+# 编辑器自动保存触发的核对：等到连续这么多秒没有新保存才开始，避免边打字边调用模型。
+AUTOSAVE_QUIET_SECONDS = 20.0
 MAX_ATTEMPTS = MAX_BACKFILL_ATTEMPTS
 
 _jobs: dict[str, dict] = {}
+# 每个「小说+章节」最近一次安排核对的时间，用于自动保存的静默期判断。
+_last_scheduled: dict[str, float] = {}
 _jobs_lock = threading.Lock()
 
 
@@ -83,11 +87,15 @@ def schedule(
     fernet,
     user_id: str,
     delay: float | None = None,
+    quiet: float = 0.0,
+    mark_pending: bool = True,
 ) -> bool:
     """正文保存后安排一次自动核对；没有写作卡、正文未变或已失败过则跳过。
 
     同一章的多次保存会合并：已有后台任务在跑或等待防抖时只标记 pending，
-    等当前任务结束后再针对最新正文核对一次。
+    等当前任务结束后再针对最新正文核对一次。quiet > 0 时（编辑器自动保存），
+    要等连续 quiet 秒没有新保存才开始核对；mark_pending=False 时不提前把卡片
+    标成「核对中」，避免用户还在打字时界面就显示核对中。
     """
     try:
         ensure_novel_alive(folder)
@@ -101,15 +109,18 @@ def schedule(
         if not _needs_backfill(card, body_digest):
             return False
         number = card["chapter"]
-        _mark_pending(folder, number)
+        if mark_pending:
+            _mark_pending(folder, number)
         key = _key(folder, number)
         wait = DEBOUNCE_SECONDS if delay is None else delay
         with _jobs_lock:
+            _last_scheduled[key] = time.time()
             job = _jobs.get(key)
             if job is not None:
                 job["pending"] = True
+                job["quiet"] = min(float(job.get("quiet") or 0.0), float(quiet))
                 return True
-            job = {"pending": False}
+            job = {"pending": False, "quiet": float(quiet)}
             _jobs[key] = job
         threading.Thread(
             target=_worker,
@@ -150,11 +161,26 @@ def schedule_stale(
     return scheduled
 
 
+def _wait_quiet(key: str, job: dict) -> None:
+    """自动保存触发的核对：等到连续 quiet 秒没有新的保存再继续。"""
+    while True:
+        with _jobs_lock:
+            quiet = float(job.get("quiet") or 0.0)
+            last = _last_scheduled.get(key, 0.0)
+        if quiet <= 0:
+            return
+        remaining = last + quiet - time.time()
+        if remaining <= 0:
+            return
+        time.sleep(min(remaining, 0.25))
+
+
 def _worker(key, job, folder, number, session_factory, fernet, user_id, delay) -> None:
     try:
         if delay > 0:
             time.sleep(delay)
         while True:
+            _wait_quiet(key, job)
             with _jobs_lock:
                 job["pending"] = False
             try:
@@ -165,11 +191,13 @@ def _worker(key, job, folder, number, session_factory, fernet, user_id, delay) -
                 if not job.get("pending"):
                     if _jobs.get(key) is job:
                         _jobs.pop(key, None)
+                    _last_scheduled.pop(key, None)
                     return
     finally:
         with _jobs_lock:
             if _jobs.get(key) is job and not job.get("pending"):
                 _jobs.pop(key, None)
+                _last_scheduled.pop(key, None)
 
 
 def _run_once(folder: Path, number: int, session_factory, fernet, user_id: str) -> None:

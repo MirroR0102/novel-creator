@@ -12,6 +12,8 @@ const state = {
   chapterDraft: "",
   chapterOriginal: "",
   chapterMtime: 0,
+  chapterAutosaved: false,
+  chapterSaveTimer: null,
   chapterHistoryOpen: false,
   chapterHistoryPreview: "",
   studioTab: "characters",
@@ -398,8 +400,14 @@ function resetAppState() {
   state.chapterDraft = "";
   state.chapterOriginal = "";
   state.chapterMtime = 0;
+  state.chapterAutosaved = false;
+  if (state.chapterSaveTimer) {
+    clearTimeout(state.chapterSaveTimer);
+    state.chapterSaveTimer = null;
+  }
   state.chapterHistoryOpen = false;
   state.chapterHistoryPreview = "";
+  document.body.classList.remove("focus-mode");
   state.studioTab = "characters";
   state.studioFocusIssue = "";
   state.view = "chat";
@@ -1747,10 +1755,19 @@ function chapterCardEffectiveStatus(card) {
   return card.status;
 }
 
+function cardDisplayStatus(card, hasBody) {
+  if (!card) return "written";
+  // 已有正文但卡片还停在计划状态（例如用户直接手写），按初稿展示。
+  if (hasBody && (card.status === "planned" || card.status === "confirmed")) return "draft";
+  return card.status;
+}
+
 function chapterCardHtml(card, options = {}) {
   const line = (label, value) => `<p><b>${label}：</b>${escapeHtml(Array.isArray(value) ? value.join("；") : String(value || "暂无"))}</p>`;
   const actual = card.backfill;
-  const meta = chapterStatusMeta(chapterCardEffectiveStatus(card));
+  const effective = options.hasBody && (card.status === "planned" || card.status === "confirmed")
+    ? "draft" : chapterCardEffectiveStatus(card);
+  const meta = chapterStatusMeta(effective);
   const staleNote = card.status === "backfill_pending" || (card.stale && card.status !== "backfill_failed")
     ? '<span class="chapter-card-stale">正在自动核对正文…</span>'
     : "";
@@ -1859,7 +1876,7 @@ function scheduleChapterRefresh(info) {
       if (holder && card) {
         const details = holder.querySelector("details");
         const open = details ? details.open : !chapter;
-        holder.innerHTML = chapterCardHtml(card, { open });
+        holder.innerHTML = chapterCardHtml(card, { open, hasBody: Boolean(chapter) });
         bindChapterCards(holder, fresh.cards || [], fresh.chapters || []);
       }
       scheduleChapterRefresh(fresh);
@@ -1906,6 +1923,139 @@ function chapterRows(info) {
   return rows;
 }
 
+function openTextPromptDialog({ id, title, label, value = "", placeholder = "", confirmText = "确定", maxLength = 120, onSubmit }) {
+  closeExistingModal(`#${id}`);
+  const mask = $(
+    `<div class="modal-mask" id="${escapeHtml(id)}" role="dialog" aria-modal="true" aria-label="${escapeHtml(title)}">
+      <div class="modal-card stack">
+        <h3>${escapeHtml(title)}</h3>
+        <label class="field-label">${escapeHtml(label)}
+          <input id="${escapeHtml(id)}-input" type="text" maxlength="${maxLength}" value="${escapeHtml(value)}" placeholder="${escapeHtml(placeholder)}" />
+        </label>
+        <div class="error" data-dialog-error></div>
+        <div class="row modal-actions">
+          <button class="btn secondary" id="${escapeHtml(id)}-cancel" type="button">取消</button>
+          <button class="btn" id="${escapeHtml(id)}-ok" type="button">${escapeHtml(confirmText)}</button>
+        </div>
+      </div>
+    </div>`
+  );
+  document.body.appendChild(mask);
+  const input = mask.querySelector(`#${id}-input`);
+  const okBtn = mask.querySelector(`#${id}-ok`);
+  const errNode = mask.querySelector("[data-dialog-error]");
+  const onKey = (event) => {
+    if (event.key === "Escape") close();
+    if (event.key === "Enter" && document.activeElement === input) {
+      event.preventDefault();
+      void submit();
+    }
+  };
+  const close = () => {
+    document.removeEventListener("keydown", onKey);
+    mask.remove();
+  };
+  const submit = async () => {
+    if (okBtn.disabled) return;
+    okBtn.disabled = true;
+    errNode.textContent = "";
+    try {
+      await onSubmit(input.value.trim());
+      close();
+    } catch (err) {
+      if (!mask.isConnected) return;
+      errNode.textContent = err.message || "操作失败";
+      okBtn.disabled = false;
+    }
+  };
+  mask._close = close;
+  document.addEventListener("keydown", onKey);
+  mask.addEventListener("click", (event) => {
+    if (event.target === mask) close();
+  });
+  mask.querySelector(`#${id}-cancel`).addEventListener("click", close);
+  okBtn.addEventListener("click", () => { void submit(); });
+  input.focus();
+  input.select();
+}
+
+function openChapterCreateDialog() {
+  const novelId = state.novel && state.novel.id;
+  if (!novelId) return;
+  openTextPromptDialog({
+    id: "chapter-create-dialog",
+    title: "新建章节",
+    label: "章节标题（可留空，默认「第N章」）",
+    placeholder: "例如：启程",
+    confirmText: "创建并开始写作",
+    onSubmit: async (title) => {
+      const result = await api(`/api/novels/${novelId}/chapters`, {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ title }),
+      });
+      if (!state.novel || state.novel.id !== novelId) return;
+      state.chapterPath = result.chapter.path;
+      state.chapterEditing = true;
+      state.chapterDraft = result.content;
+      state.chapterOriginal = result.content;
+      state.chapterMtime = typeof result.chapter.mtime === "number" ? result.chapter.mtime : 0;
+      state.chapterAutosaved = false;
+      state.chapterHistoryOpen = false;
+      state.chapterHistoryPreview = "";
+      await renderShell();
+      showToast(`已新建${result.chapter.title || result.chapter.name}`);
+    },
+  });
+}
+
+function openChapterRenameDialog(chapter) {
+  const novelId = state.novel && state.novel.id;
+  if (!novelId || !chapter) return;
+  openTextPromptDialog({
+    id: "chapter-rename-dialog",
+    title: "重命名章节",
+    label: "章节标题",
+    value: chapter.title || chapter.name,
+    confirmText: "保存标题",
+    onSubmit: async (title) => {
+      if (!title) throw new Error("章节标题不能为空");
+      await api(`/api/novels/${novelId}/chapters/rename`, {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ path: chapter.path, title, base_mtime: chapter.mtime }),
+      });
+      if (!state.novel || state.novel.id !== novelId) return;
+      await renderShell();
+      showToast("章节标题已更新");
+    },
+  });
+}
+
+async function deleteChapterFile(chapter, card) {
+  const novelId = state.novel && state.novel.id;
+  if (!novelId || !chapter) return;
+  const ok = await confirmDialog({
+    title: "删除章节",
+    message: `确定删除「${chapter.title || chapter.name}」吗？正文${card ? "和这一章的写作卡" : ""}会一起删除，历史版本仍会保留，重新创建同名章节后可找回。`,
+    confirmText: "删除",
+    cancelText: "取消",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const query = `path=${encodeURIComponent(chapter.path)}${typeof chapter.mtime === "number" ? `&base_mtime=${encodeURIComponent(String(chapter.mtime))}` : ""}`;
+    await api(`/api/novels/${novelId}/chapters?${query}`, { method: "DELETE", headers: authHeaders() });
+    if (!state.novel || state.novel.id !== novelId) return;
+    resetChapterEdit();
+    state.chapterPath = "";
+    await renderShell();
+    showToast(`已删除${chapter.title || chapter.name}`);
+  } catch (err) {
+    setError(err.message);
+  }
+}
+
 async function renderChapters(main) {
   const info = await api(`/api/novels/${state.novel.id}/chapters`, { headers: authHeaders() });
   if (!main.isConnected) return;
@@ -1927,9 +2077,9 @@ async function renderChapters(main) {
   const plannedRows = rows.filter((row) => !row.hasFile).length;
   const nextCard = (info.cards || []).find((card) => card.chapter === info.next_number);
   if (nextCard) {
-    actions.innerHTML = `<button class="btn" id="open-next-card" type="button">查看第${info.next_number}章写作卡</button>`;
+    actions.innerHTML = `<button class="btn secondary" id="new-chapter" type="button">新建章节</button><button class="btn" id="open-next-card" type="button">查看第${info.next_number}章写作卡</button>`;
   } else {
-    actions.innerHTML = `<button class="btn" id="continue-next" type="button">续写${escapeHtml(info.next_title)}</button><button class="btn secondary" id="generate-card" type="button">生成第${info.next_number}章写作卡</button>`;
+    actions.innerHTML = `<button class="btn secondary" id="new-chapter" type="button">新建章节</button><button class="btn" id="continue-next" type="button">续写${escapeHtml(info.next_title)}</button><button class="btn secondary" id="generate-card" type="button">生成第${info.next_number}章写作卡</button>`;
   }
   const target = info.target_words || 0;
   const percent = target > 0 ? Math.min(100, Math.round((info.total_words / target) * 100)) : 0;
@@ -1965,13 +2115,13 @@ async function renderChapters(main) {
   `;
   const list = body.querySelector("#chapter-list");
   if (!rows.length) {
-    list.innerHTML = `<div class="empty chapter-empty">还没有章节。点击右上角「续写${escapeHtml(info.next_title)}」让写作智能体开始写第一章，或在对话里让主智能体安排分章节写作。</div>`;
+    list.innerHTML = `<div class="empty chapter-empty">还没有章节。点击右上角「新建章节」自己开始写，或点「续写${escapeHtml(info.next_title)}」让写作智能体写第一章，也可以在对话里让主智能体安排分章节写作。</div>`;
   } else {
     rows.forEach((row) => {
       const meta = row.hasFile
         ? `${row.name} · ${formatNumber(row.words)} 字 · ${row.updated_at}`
         : `待写 · 目标 ${formatNumber(row.card && row.card.target_words)} 字`;
-      const pill = chapterStatusMeta(row.card ? row.card.status : "written");
+      const pill = chapterStatusMeta(cardDisplayStatus(row.card, row.hasFile));
       const goal = !row.hasFile && row.card && row.card.goal
         ? `<span class="chapter-item-goal">${escapeHtml(row.card.goal)}</span>` : "";
       const btn = document.createElement("button");
@@ -2031,6 +2181,8 @@ async function renderChapters(main) {
       catch (err) { generateBtn.disabled = false; setError(err.message); }
     });
   }
+  const newChapterBtn = actions.querySelector("#new-chapter");
+  if (newChapterBtn) newChapterBtn.addEventListener("click", openChapterCreateDialog);
   const continueBtn = actions.querySelector("#continue-next");
   scheduleChapterRefresh(info);
   if (!continueBtn) return;
@@ -2080,12 +2232,15 @@ async function renderChapterReader(body, info, path) {
         <div class="tool-right">
           <button class="btn ghost" id="download-chapter" type="button">下载本章</button>
           <button class="btn ghost" id="history-chapter" type="button" disabled>历史</button>
+          <button class="btn ghost" id="rename-chapter" type="button"${chapter ? "" : " hidden"}>重命名</button>
+          <button class="btn ghost danger-ghost" id="delete-chapter" type="button"${chapter ? "" : " hidden"}>删除</button>
           <button class="btn" id="edit-chapter" type="button" disabled>编辑</button>
         </div>
       </div>
-      <div id="reader-card">${card ? chapterCardHtml(card, { open: !chapter }) : ""}</div>
+      <div id="reader-card">${card ? chapterCardHtml(card, { open: !chapter, hasBody: Boolean(chapter) }) : ""}</div>
       ${chapter && !card && chapter.number ? '<button class="btn secondary" id="reader-generate-card" type="button">为本章生成对照卡</button>' : ""}
       <article class="file-article md-body" id="chapter-reader">正在读取…</article>
+      <div class="error" data-error></div>
     </div>
   `;
   body.querySelector("#back-chapters").addEventListener("click", async () => {
@@ -2114,6 +2269,10 @@ async function renderChapterReader(body, info, path) {
     return;
   }
   downloadBtn.addEventListener("click", () => downloadChapter(chapter));
+  const renameBtn = body.querySelector("#rename-chapter");
+  const deleteBtn = body.querySelector("#delete-chapter");
+  if (renameBtn) renameBtn.addEventListener("click", () => openChapterRenameDialog(chapter));
+  if (deleteBtn) deleteBtn.addEventListener("click", () => deleteChapterFile(chapter, card));
   historyBtn.disabled = false;
   historyBtn.addEventListener("click", async () => {
     state.chapterHistoryOpen = true;
@@ -2133,10 +2292,27 @@ async function renderChapterReader(body, info, path) {
   }
   editBtn.disabled = false;
   editBtn.addEventListener("click", async () => {
+    const novelId = state.novel.id;
+    const local = readLocalDraft(novelId, path);
+    let draft = rawContent;
+    if (local && local.content !== rawContent && local.original === rawContent) {
+      const restore = await confirmDialog({
+        title: "恢复未保存的草稿",
+        message: "检测到上次离开编辑时还有未保存到服务器的草稿，要恢复吗？",
+        confirmText: "恢复草稿",
+        cancelText: "丢弃草稿",
+      });
+      if (restore) draft = local.content;
+      else clearLocalDraft(novelId, path);
+    } else if (local) {
+      clearLocalDraft(novelId, path);
+    }
+    if (!state.novel || state.novel.id !== novelId || state.chapterPath !== path) return;
     state.chapterEditing = true;
-    state.chapterDraft = rawContent;
+    state.chapterDraft = draft;
     state.chapterOriginal = rawContent;
     state.chapterMtime = typeof chapter.mtime === "number" ? chapter.mtime : 0;
+    state.chapterAutosaved = false;
     await renderShell();
   });
 }
@@ -2146,23 +2322,143 @@ function chapterEditDirty() {
 }
 
 async function confirmDiscardChapterEdit() {
-  if (!chapterEditDirty()) return true;
-  return confirmDialog({
-    title: "放弃修改",
-    message: "章节还有未保存的修改，确定放弃吗？",
-    confirmText: "放弃修改",
-    cancelText: "继续编辑",
-    danger: true,
-  });
+  if (!state.chapterEditing) return true;
+  if (chapterEditDirty()) {
+    const ok = await confirmDialog({
+      title: "放弃修改",
+      message: "章节还有未保存的修改，确定放弃吗？",
+      confirmText: "放弃修改",
+      cancelText: "继续编辑",
+      danger: true,
+    });
+    if (!ok) return false;
+    clearLocalDraft(state.novel && state.novel.id, state.chapterPath);
+    return true;
+  }
+  // 已自动保存但还没触发写作卡核对：离开前用一次普通保存收尾，让核对跟上最新正文。
+  if (state.chapterAutosaved) await flushChapterCheck();
+  return true;
+}
+
+async function flushChapterCheck() {
+  const novelId = state.novel && state.novel.id;
+  const path = state.chapterPath;
+  if (!novelId || !path || !state.chapterEditing) return;
+  try {
+    await api(`/api/novels/${novelId}/chapters/content`, {
+      method: "PUT",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        path,
+        content: state.chapterDraft,
+        base_mtime: state.chapterMtime,
+        base_content: state.chapterOriginal,
+        autosave: false,
+      }),
+    });
+  } catch {
+    // 收尾触发核对失败不影响离开编辑，下次保存会再次触发。
+  }
+  state.chapterAutosaved = false;
 }
 
 function resetChapterEdit() {
+  if (state.chapterSaveTimer) {
+    clearTimeout(state.chapterSaveTimer);
+    state.chapterSaveTimer = null;
+  }
   state.chapterEditing = false;
   state.chapterDraft = "";
   state.chapterOriginal = "";
   state.chapterMtime = 0;
+  state.chapterAutosaved = false;
   state.chapterHistoryOpen = false;
   state.chapterHistoryPreview = "";
+  document.body.classList.remove("focus-mode");
+}
+
+const EDITOR_PREFS_KEY = "editor-prefs";
+const EDITOR_PREF_DEFAULTS = { fontSize: 17, lineHeight: 1.9, paper: "theme" };
+const EDITOR_FONT_SIZES = [15, 16, 17, 18, 20, 22];
+const EDITOR_LINE_HEIGHTS = [1.6, 1.8, 1.9, 2.0, 2.2];
+const EDITOR_PAPERS = ["theme", "paper", "white", "night"];
+
+function readEditorPrefs() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(EDITOR_PREFS_KEY) || "{}");
+    return {
+      fontSize: EDITOR_FONT_SIZES.includes(Number(raw.fontSize)) ? Number(raw.fontSize) : EDITOR_PREF_DEFAULTS.fontSize,
+      lineHeight: EDITOR_LINE_HEIGHTS.includes(Number(raw.lineHeight)) ? Number(raw.lineHeight) : EDITOR_PREF_DEFAULTS.lineHeight,
+      paper: EDITOR_PAPERS.includes(raw.paper) ? raw.paper : EDITOR_PREF_DEFAULTS.paper,
+    };
+  } catch {
+    return { ...EDITOR_PREF_DEFAULTS };
+  }
+}
+
+function writeEditorPrefs(prefs) {
+  try {
+    localStorage.setItem(EDITOR_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // 隐私模式等无法写入时，只在本次编辑生效。
+  }
+}
+
+function applyEditorPrefs(wrap, prefs) {
+  if (!wrap) return;
+  wrap.style.setProperty("--ed-size", `${prefs.fontSize}px`);
+  wrap.style.setProperty("--ed-line", String(prefs.lineHeight));
+  wrap.classList.remove("paper-paper", "paper-white", "paper-night");
+  if (prefs.paper !== "theme") wrap.classList.add(`paper-${prefs.paper}`);
+}
+
+function draftStorageKey(novelId, path) {
+  return `chapter-draft:${novelId || ""}:${path || ""}`;
+}
+
+function readLocalDraft(novelId, path) {
+  if (!novelId || !path) return null;
+  try {
+    const raw = JSON.parse(localStorage.getItem(draftStorageKey(novelId, path)) || "null");
+    if (!raw || typeof raw.content !== "string" || typeof raw.original !== "string") return null;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalDraft(novelId, path, content, original, mtime) {
+  if (!novelId || !path) return;
+  try {
+    localStorage.setItem(draftStorageKey(novelId, path), JSON.stringify({ content, original, mtime, savedAt: Date.now() }));
+  } catch {
+    // 本地草稿只是兜底，存不下时不影响编辑与服务器自动保存。
+  }
+}
+
+function clearLocalDraft(novelId, path) {
+  if (!novelId || !path) return;
+  try {
+    localStorage.removeItem(draftStorageKey(novelId, path));
+  } catch {
+    // 忽略存储异常
+  }
+}
+
+function splitChapterContent(content) {
+  const text = String(content || "");
+  const lines = text.split(/\r?\n/);
+  const index = lines.findIndex((line) => line.trim().startsWith("# "));
+  if (index < 0) return { title: "", body: text };
+  const title = lines[index].trim().slice(2).trim();
+  const body = lines.slice(index + 1).join("\n").replace(/^\n+/, "");
+  return { title, body };
+}
+
+function composeChapterContent(title, body) {
+  const cleanedTitle = String(title || "").trim().replace(/\s+/g, " ");
+  const cleanedBody = String(body || "").replace(/^\n+/, "");
+  return (cleanedTitle ? `# ${cleanedTitle}\n\n` : "") + cleanedBody;
 }
 
 function countDraftWords(text) {
@@ -2344,84 +2640,263 @@ function renderChapterEditor(body, info, path) {
     });
     return;
   }
+  const novelId = state.novel.id;
+  const split = splitChapterContent(state.chapterDraft);
+  const prefs = readEditorPrefs();
+  const optionsHtml = (values, current, label) => values
+    .map((value) => `<option value="${value}"${Number(value) === Number(current) ? " selected" : ""}>${escapeHtml(label(value))}</option>`)
+    .join("");
   body.innerHTML = `
-    <div class="panel-page chapters-page reader-page">
-      <div class="chapter-reader-head row">
-        <button class="btn secondary" id="cancel-edit" type="button">取消</button>
-        <button class="btn" id="save-chapter" type="button">保存修改</button>
+    <div class="panel-page chapters-page reader-page editor-page">
+      <div class="chapter-reader-head row editor-toolbar">
+        <button class="btn secondary" id="cancel-edit" type="button">完成</button>
+        <span class="editor-save-state" id="editor-save-state" role="status"></span>
+        <div class="tool-right">
+          <button class="btn ghost" id="focus-toggle" type="button" aria-pressed="false">专注模式</button>
+          <button class="btn ghost" id="editor-prefs-toggle" type="button" aria-expanded="false">排版</button>
+          <button class="btn" id="save-chapter" type="button">保存</button>
+        </div>
       </div>
-      <div class="chapter-editor">
+      <div class="editor-prefs" id="editor-prefs" hidden>
+        <label class="inline-label">字号
+          <select id="ed-font-size">${optionsHtml(EDITOR_FONT_SIZES, prefs.fontSize, (value) => `${value}px`)}</select>
+        </label>
+        <label class="inline-label">行距
+          <select id="ed-line-height">${optionsHtml(EDITOR_LINE_HEIGHTS, prefs.lineHeight, (value) => Number(value).toFixed(1))}</select>
+        </label>
+        <div class="editor-paper" id="ed-paper">
+          <span class="inline-label">底色</span>
+          ${[["theme", "跟随主题"], ["paper", "米黄"], ["white", "纯白"], ["night", "夜间"]]
+            .map(([id, label]) => `<button class="tpick${prefs.paper === id ? " active" : ""}" type="button" data-ed-paper="${id}">${label}</button>`)
+            .join("")}
+        </div>
+      </div>
+      <div class="chapter-editor" id="chapter-editor-wrap">
+        <input id="chapter-title-input" class="chapter-title-input" type="text" maxlength="120" value="${escapeHtml(split.title || chapter.name)}" placeholder="章节标题，例如：第1章 启程" aria-label="章节标题" />
         <textarea id="chapter-editor" spellcheck="false" placeholder="章节正文…"></textarea>
-        <section class="rewrite-panel">
-          <p class="muted">在正文中选中文字，再输入改稿要求。采纳只修改草稿，保存后进入既有版本历史。</p>
-          <textarea id="rewrite-instruction" maxlength="2000" rows="2" placeholder="例如：保留情节，加强动作描写"></textarea>
-          <div class="row">
-            <button class="btn secondary" id="rewrite-start" type="button">改写选区</button>
-            <button class="btn secondary" id="rewrite-stop" type="button" disabled>停止生成</button>
-            <button class="btn secondary" id="rewrite-discard" type="button">放弃建议</button>
-            <button class="btn" id="rewrite-accept" type="button" disabled>采纳到草稿</button>
-          </div>
-          <p id="rewrite-status" role="status"></p>
-          <div class="rewrite-comparison" hidden>
-            <section><h4>原文</h4><pre id="rewrite-original"></pre></section>
-            <section><h4>改稿建议</h4><pre id="rewrite-result"></pre></section>
-          </div>
-        </section>
         <div class="chapter-editor-meta muted">
           <span id="editor-words"></span>
-          <span>修改会直接写回 ${escapeHtml(chapter.name)}.md，保存后字数与进度自动更新。</span>
+          <span>正文会自动保存到 ${escapeHtml(chapter.name)}.md；保存后字数、进度与写作卡核对自动更新。</span>
         </div>
         <div class="error" data-error></div>
       </div>
+      <section class="rewrite-panel">
+        <p class="muted">在正文中选中文字，再输入改稿要求。采纳只修改草稿，保存后进入既有版本历史。</p>
+        <textarea id="rewrite-instruction" maxlength="2000" rows="2" placeholder="例如：保留情节，加强动作描写"></textarea>
+        <div class="row">
+          <button class="btn secondary" id="rewrite-start" type="button">改写选区</button>
+          <button class="btn secondary" id="rewrite-stop" type="button" disabled>停止生成</button>
+          <button class="btn secondary" id="rewrite-discard" type="button">放弃建议</button>
+          <button class="btn" id="rewrite-accept" type="button" disabled>采纳到草稿</button>
+        </div>
+        <p id="rewrite-status" role="status"></p>
+        <div class="rewrite-comparison" hidden>
+          <section><h4>原文</h4><pre id="rewrite-original"></pre></section>
+          <section><h4>改稿建议</h4><pre id="rewrite-result"></pre></section>
+        </div>
+      </section>
     </div>
   `;
+  const page = body.querySelector(".editor-page");
   const editor = body.querySelector("#chapter-editor");
+  const titleInput = body.querySelector("#chapter-title-input");
   const wordsNode = body.querySelector("#editor-words");
   const saveBtn = body.querySelector("#save-chapter");
+  const saveState = body.querySelector("#editor-save-state");
+  const rewriteStart = body.querySelector("#rewrite-start");
+  const wrap = body.querySelector("#chapter-editor-wrap");
+  const prefsPanel = body.querySelector("#editor-prefs");
+  const prefsToggle = body.querySelector("#editor-prefs-toggle");
+  const focusBtn = body.querySelector("#focus-toggle");
+  const AUTOSAVE_DELAY_MS = 3000;
+  let saving = false;
+  let autosavePaused = false;
+  const current = () => editor.isConnected && state.novel?.id === novelId && state.chapterPath === path && state.chapterEditing;
+  const setSaveState = (text) => { if (saveState) saveState.textContent = text; };
   const updateWords = () => {
-    wordsNode.textContent = `当前 ${formatNumber(countDraftWords(editor.value))} 字`;
+    const target = chapter.card && chapter.card.target_words ? ` · 本章目标 ${formatNumber(chapter.card.target_words)} 字` : "";
+    wordsNode.textContent = `当前 ${formatNumber(countDraftWords(state.chapterDraft))} 字${target}`;
   };
-  editor.value = state.chapterDraft;
-  bindSelectionRewrite(body, editor, path, saveBtn, updateWords);
-  updateWords();
-  editor.addEventListener("input", () => {
-    state.chapterDraft = editor.value;
-    updateWords();
+  const syncDraft = () => { state.chapterDraft = composeChapterContent(titleInput.value, editor.value); };
+  editor.value = split.body;
+  const rewrite = bindSelectionRewrite(body, editor, path, saveBtn, updateWords) || {};
+  const rewriteRunning = () => Boolean(rewrite.isRunning && rewrite.isRunning());
+  const applyPrefs = () => {
+    const currentPrefs = readEditorPrefs();
+    applyEditorPrefs(wrap, currentPrefs);
+    body.querySelectorAll("[data-ed-paper]").forEach((btn) => btn.classList.toggle("active", btn.dataset.edPaper === currentPrefs.paper));
+  };
+  applyPrefs();
+  prefsToggle.addEventListener("click", () => {
+    prefsPanel.hidden = !prefsPanel.hidden;
+    prefsToggle.setAttribute("aria-expanded", String(!prefsPanel.hidden));
   });
-  const cancelEdit = async () => {
-    if (!(await confirmDiscardChapterEdit())) return;
+  body.querySelector("#ed-font-size").addEventListener("change", (event) => {
+    const next = readEditorPrefs();
+    next.fontSize = Number(event.target.value) || EDITOR_PREF_DEFAULTS.fontSize;
+    writeEditorPrefs(next);
+    applyPrefs();
+  });
+  body.querySelector("#ed-line-height").addEventListener("change", (event) => {
+    const next = readEditorPrefs();
+    next.lineHeight = Number(event.target.value) || EDITOR_PREF_DEFAULTS.lineHeight;
+    writeEditorPrefs(next);
+    applyPrefs();
+  });
+  body.querySelectorAll("[data-ed-paper]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = readEditorPrefs();
+      next.paper = btn.dataset.edPaper;
+      writeEditorPrefs(next);
+      applyPrefs();
+    });
+  });
+  const syncFocus = () => {
+    const on = document.body.classList.contains("focus-mode");
+    focusBtn.textContent = on ? "退出专注" : "专注模式";
+    focusBtn.setAttribute("aria-pressed", String(on));
+  };
+  focusBtn.addEventListener("click", () => {
+    document.body.classList.toggle("focus-mode");
+    syncFocus();
+  });
+  syncFocus();
+  page.addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && (event.key === "s" || event.key === "S")) {
+      event.preventDefault();
+      if (!saveBtn.disabled && !editor.disabled) {
+        setError("");
+        void saveChapter({ autosave: false });
+      }
+      return;
+    }
+    if (event.key === "Escape" && document.body.classList.contains("focus-mode") && !document.querySelector(".modal-mask")) {
+      event.preventDefault();
+      document.body.classList.remove("focus-mode");
+      syncFocus();
+    }
+  });
+  function scheduleAutosave(delay = AUTOSAVE_DELAY_MS) {
+    if (state.chapterSaveTimer) clearTimeout(state.chapterSaveTimer);
+    state.chapterSaveTimer = setTimeout(() => {
+      state.chapterSaveTimer = null;
+      void autosaveNow();
+    }, delay);
+  }
+  async function autosaveNow() {
+    if (autosavePaused || !current()) return;
+    if (state.chapterDraft === state.chapterOriginal) return;
+    const ok = await saveChapter({ autosave: true });
+    if (ok && !autosavePaused && current() && state.chapterDraft !== state.chapterOriginal) scheduleAutosave();
+  }
+  async function saveChapter({ autosave = false, force = false } = {}) {
+    if (!current()) return false;
+    if (saving || saveBtn.disabled || editor.disabled) return false;
+    if (state.chapterDraft === state.chapterOriginal && !force) return true;
+    const content = state.chapterDraft;
+    const baseOriginal = state.chapterOriginal;
+    const baseMtime = state.chapterMtime;
+    saving = true;
+    saveBtn.disabled = true;
+    if (!autosave) rewriteStart.disabled = true;
+    setSaveState(autosave ? "正在自动保存…" : "正在保存…");
+    try {
+      const result = await api(`/api/novels/${novelId}/chapters/content`, {
+        method: "PUT",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ path, content, base_mtime: baseMtime, base_content: baseOriginal, autosave }),
+      });
+      if (!current()) return true;
+      state.chapterOriginal = content;
+      if (result && result.chapter && typeof result.chapter.mtime === "number") state.chapterMtime = result.chapter.mtime;
+      clearLocalDraft(novelId, path);
+      if (autosave) {
+        state.chapterAutosaved = true;
+        const now = new Date();
+        setSaveState(`已自动保存 ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`);
+      } else {
+        state.chapterAutosaved = false;
+        setError("");
+        setSaveState("已保存");
+        if (!force) showToast(`已保存，共 ${formatNumber(result.chapter.words)} 字`);
+      }
+      updateWords();
+      return true;
+    } catch (err) {
+      if (!current()) return false;
+      if (autosave) {
+        if (err.status === 409) {
+          autosavePaused = true;
+          setSaveState("自动保存已暂停：正文已在别处更新");
+          setError(`${err.message} 草稿已保存在本机，可复制后刷新页面。`);
+        } else {
+          setSaveState("自动保存失败，稍后重试");
+          scheduleAutosave(8000);
+        }
+      } else {
+        setSaveState("保存失败");
+        setError(err.message);
+      }
+      return false;
+    } finally {
+      saving = false;
+      if (current()) {
+        saveBtn.disabled = rewriteRunning();
+        if (!autosave) rewriteStart.disabled = rewriteRunning();
+      }
+    }
+  }
+  const persistLocal = () => {
+    if (state.chapterDraft === state.chapterOriginal) return;
+    writeLocalDraft(novelId, path, state.chapterDraft, state.chapterOriginal, state.chapterMtime);
+  };
+  const onEdit = () => {
+    syncDraft();
+    updateWords();
+    persistLocal();
+    if (state.chapterDraft !== state.chapterOriginal) {
+      if (!autosavePaused) {
+        setSaveState("有未保存修改");
+        scheduleAutosave();
+      }
+    } else {
+      setSaveState("");
+    }
+  };
+  titleInput.addEventListener("input", onEdit);
+  editor.addEventListener("input", onEdit);
+  updateWords();
+  if (state.chapterDraft !== state.chapterOriginal) setSaveState("有未保存修改");
+  const finishEdit = async () => {
+    if (state.chapterSaveTimer) {
+      clearTimeout(state.chapterSaveTimer);
+      state.chapterSaveTimer = null;
+    }
+    if (chapterEditDirty()) {
+      setError("");
+      const saved = rewriteRunning() ? false : await saveChapter({ autosave: false });
+      if (!saved) {
+        if (!current()) return;
+        const discard = await confirmDialog({
+          title: "保存失败",
+          message: "当前无法保存到服务器，仍要离开编辑吗？未保存的草稿已保留在本机，下次打开编辑时可以恢复。",
+          confirmText: "放弃修改",
+          cancelText: "继续编辑",
+          danger: true,
+        });
+        if (!discard) return;
+      }
+    } else if (state.chapterAutosaved) {
+      await flushChapterCheck();
+    }
+    if (!current()) return;
     resetChapterEdit();
     await renderShell();
   };
-  body.querySelector("#cancel-edit").addEventListener("click", cancelEdit);
-  saveBtn.addEventListener("click", async () => {
+  body.querySelector("#cancel-edit").addEventListener("click", () => { void finishEdit(); });
+  saveBtn.addEventListener("click", () => {
     setError("");
-    saveBtn.disabled = true;
-    editor.disabled = true;
-    body.querySelector("#rewrite-start").disabled = true;
-    const savingNovel = state.novel.id;
-    try {
-      const result = await api(`/api/novels/${savingNovel}/chapters/content`, {
-        method: "PUT",
-        headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({
-          path,
-          content: editor.value,
-          base_mtime: state.chapterMtime,
-          base_content: state.chapterOriginal,
-        }),
-      });
-      if (!editor.isConnected || state.novel?.id !== savingNovel || state.chapterPath !== path) return;
-      resetChapterEdit();
-      await renderShell();
-      showToast(`已保存，共 ${formatNumber(result.chapter.words)} 字`);
-    } catch (err) {
-      if (!editor.isConnected || state.novel?.id !== savingNovel || state.chapterPath !== path) return;
-      saveBtn.disabled = false;
-      editor.disabled = false;
-      body.querySelector("#rewrite-start").disabled = false;
-      setError(err.message);
-    }
+    void saveChapter({ autosave: false });
   });
 }
 
@@ -2462,8 +2937,13 @@ function bindSelectionRewrite(body, editor, path, saveBtn, updateWords) {
   let running = false;
   let turnId = "";
   const current = () => editor.isConnected && state.novel?.id === novelId && state.chapterPath === path && state.chapterEditing;
+  const titleInput = body.querySelector("#chapter-title-input");
+  const hasTitleInput = Boolean(titleInput && titleInput.isConnected);
+  const fullDraft = () => (hasTitleInput ? composeChapterContent(titleInput.value, editor.value) : editor.value);
+  const syncDraft = () => { state.chapterDraft = fullDraft(); };
   const invalidate = () => { revision++; suggestion = null; acceptBtn.disabled = true; };
   editor.addEventListener("input", invalidate);
+  if (hasTitleInput) titleInput.addEventListener("input", invalidate);
   editor.addEventListener("select", () => {
     if (suggestion && (editor.selectionStart !== suggestion.start || editor.selectionEnd !== suggestion.end)) {
       invalidate();
@@ -2495,7 +2975,7 @@ function bindSelectionRewrite(body, editor, path, saveBtn, updateWords) {
       return;
     }
     editor.value = item.draft.slice(0, item.start) + item.replacement + item.draft.slice(item.end);
-    state.chapterDraft = editor.value;
+    syncDraft();
     invalidate();
     comparison.hidden = true;
     updateWords();
@@ -2505,9 +2985,13 @@ function bindSelectionRewrite(body, editor, path, saveBtn, updateWords) {
     if (running || !current()) return;
     const start = editor.selectionStart;
     const end = editor.selectionEnd;
-    const draft = editor.value;
+    const bodyDraft = editor.value;
+    const draft = fullDraft();
+    const prefix = draft.slice(0, draft.length - bodyDraft.length);
+    const startCp = Array.from(prefix).length + Array.from(bodyDraft.slice(0, start)).length;
+    const endCp = Array.from(prefix).length + Array.from(bodyDraft.slice(0, end)).length;
     const instruction = body.querySelector("#rewrite-instruction").value.trim();
-    if (!instruction || !draft.slice(start, end).trim() || Array.from(draft.slice(start, end)).length > 12000) {
+    if (!instruction || !bodyDraft.slice(start, end).trim() || Array.from(bodyDraft.slice(start, end)).length > 12000) {
       status.textContent = "请选择 1 至 12000 字正文，并输入改稿要求。";
       return;
     }
@@ -2523,8 +3007,8 @@ function bindSelectionRewrite(body, editor, path, saveBtn, updateWords) {
       const task = await api(`${base}/chapters/rewrite`, {
         method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ path, content: draft, original: state.chapterOriginal,
-          base_mtime: state.chapterMtime, start: Array.from(draft.slice(0, start)).length,
-          end: Array.from(draft.slice(0, end)).length, instruction }),
+          base_mtime: state.chapterMtime, start: startCp,
+          end: endCp, instruction }),
       });
       turnId = task.turn_id;
       if (!current()) return;
@@ -2540,12 +3024,12 @@ function bindSelectionRewrite(body, editor, path, saveBtn, updateWords) {
         const final = history.messages.find((message) => message.turn_id === turnId && message.kind === "final" && message.role === "assistant");
         if (final) {
           const result = JSON.parse(final.content);
-          if (revision !== capturedRevision || editor.value !== draft || editor.selectionStart !== start || editor.selectionEnd !== end) {
+          if (revision !== capturedRevision || fullDraft() !== draft || editor.selectionStart !== start || editor.selectionEnd !== end) {
             status.textContent = "正文或选区已变化，旧建议不会被采纳；请重新生成。";
             return;
           }
-          suggestion = { start, end, draft, replacement: result.replacement, revision };
-          body.querySelector("#rewrite-original").textContent = draft.slice(start, end);
+          suggestion = { start, end, draft: bodyDraft, replacement: result.replacement, revision };
+          body.querySelector("#rewrite-original").textContent = bodyDraft.slice(start, end);
           body.querySelector("#rewrite-result").textContent = result.replacement;
           comparison.hidden = false;
           acceptBtn.disabled = false;
@@ -2569,6 +3053,7 @@ function bindSelectionRewrite(body, editor, path, saveBtn, updateWords) {
       if (current()) { startBtn.disabled = saveBtn.disabled = false; stopBtn.disabled = true; }
     }
   });
+  return { isRunning: () => running };
 }
 
 async function downloadChapter(chapter) {

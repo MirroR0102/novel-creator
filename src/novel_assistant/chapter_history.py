@@ -173,6 +173,20 @@ def snapshot_version(folder: Path, relative: str, source: str = "agent") -> dict
     return _version_item(path, current)
 
 
+def latest_version_mtime(folder: Path, relative: str) -> float | None:
+    """最近一个历史版本的写入时间；没有历史版本或不支持的文件返回 None。"""
+    target = _version_relative(relative)
+    if target is None:
+        return None
+    files = _version_files(folder, target)
+    if not files:
+        return None
+    try:
+        return files[-1].stat().st_mtime
+    except OSError:
+        return None
+
+
 def list_history(folder: Path, relative: str) -> list[dict]:
     """返回某个章节/设定文件的历史版本列表，新的在前。"""
     target = _version_relative(relative)

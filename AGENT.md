@@ -340,3 +340,12 @@
 - `chapter_cards.backfill_card`：提示词带上共享资料与写前计划，输出精简为 `goal_outcome`（目标达成情况 + 依据）、`conflict_outcome`（冲突如何解决）、`foreshadowing_outcome`（每条伏笔状态 + 依据），限制每项一句话；旧卡片 `summary` 字段加载时兼容映射。最多尝试 3 次，失败间隔 1.5 秒；3 次都失败才标记 `backfill_failed` 并记录 `last_failed_digest`，同一正文不再自动重跑，卡片页此时才显示「重新核对」按钮；成功/手动重试后清除失败记录。卡片写入流程（按卡片写作）复用同一核对逻辑，同样自动重试 3 次。
 - 触发入口：手动保存章节、恢复历史版本、导入章节文件、文件页覆盖章节、智能体对话写入章节（后台轮次结束后扫描 stale 卡片）。状态文案改为「核对中 / 核对未完成」，前端去掉常规「回填实际结果」按钮，章节页与阅读页在核对中每 2 秒轮询并原地更新卡片。
 - 测试：新增 `tests/test_part22_auto_backfill.py` 7 项（保存触发并携带共享资料、无卡片纯手写不调用模型、3 次失败后手动重试恢复、第三次重试成功、连续保存合并、前端只在失败时显示重新核对并轮询）；同步更新 `test_chapter_cards.py` 与 `test_part21_chapter_ui.py`；`sw.js` 缓存 v35 → v36，8 个测试文件同步；`node --check app.js` 通过；全套 pytest 360 passed。
+
+## 2026-12-30 章节写作体验（新建/重命名/删除、自动保存、专注模式、排版偏好）
+
+- 后端章节操作：`chapters.create_chapter(folder, title="")`（自动取下一章号；空标题生成「第N章」；下一章已有写作卡时沿用卡片文件名与卡片联动；`chapters` 智能体运行中返回 409）、`rename_chapter`（只替换首个 `# ` 标题行，旧内容存历史并记改动记录，校验 `base_mtime`）、`delete_chapter`（先存历史快照再删正文；同章写作卡在相同锁顺序下一起删除）。新增路由 `POST /api/novels/{id}/chapters`、`POST .../chapters/rename`、`DELETE .../chapters?path=&base_mtime=`；`schemas.py` 增加对应请求/响应模型，`ChapterCreateResponse` 带正文内容以便直接进入编辑。
+- 自动保存：`PUT .../chapters/content` 支持 `autosave=true`；正文变化时若距最近历史版本不足 `AUTOSAVE_SNAPSHOT_INTERVAL=180s` 只写正文、不新增版本也不写改动记录；自动保存触发的自动核对走 `AUTOSAVE_QUIET_SECONDS=20s` 静默期（`chapter_backfill.schedule(quiet=, mark_pending=False)`，`_wait_quiet` 等待停止输入），离开编辑器或手动保存时 `flushChapterCheck()` 立即触发核对，避免边打字边调模型。
+- 前端章节编辑器（`renderChapterEditor` 重写）：标题独立输入框（最多 120 字，保存时与正文拼为 `# 标题`），正文 textarea 只编辑正文；停止输入 3 秒自动保存并显示「已自动保存 HH:MM」，未保存草稿同步写入 `localStorage`（`chapter-draft:{novelId}:{path}`），再次进入编辑时若服务器内容未变则提示恢复草稿；Ctrl/Cmd+S 手动保存；专注模式（隐藏侧栏/文件栏/顶栏与改稿面板，Esc 退出）；排版面板（字号 15–22、行距、底色跟随主题/米黄/纯白/夜间，存 `localStorage` 的 `editor-prefs`）；点「完成」时若仍有未保存改动先保存，失败则确认放弃或继续编辑，已自动保存但未核对时补发一次手动保存触发核对。
+- 章节列表与阅读页：右上角新增「新建章节」按钮（弹窗输入标题，创建后直接进入编辑）；阅读页新增「重命名」「删除」入口（删除确认说明会一并删除写作卡、历史版本保留）；章节卡显示状态用 `cardDisplayStatus(card, hasBody)`，有正文但卡片仍为待确认/计划时按初稿展示；`bindSelectionRewrite` 适配标题输入框，改稿选区按正文偏移映射，采纳后回写草稿与标题。
+- 样式：`app.css` 增加 `.chapter-title-input`、纸张底色类、工具栏与保存状态、排版面板、`body.focus-mode` 规则；`sw.js` 缓存 v36 → v37，11 个测试文件同步版本断言。
+- 测试：新增 `tests/test_part23_writing.py` 10 项（新建标题/改动记录/校验、复用待写卡片文件名、智能体运行中拒绝新建、重命名保留正文与历史并校验 mtime、删除同时移除卡片且保留历史、自动保存节流历史版本、自动保存保留冲突检测、自动保存走静默核对与手动立即触发、快速自动保存合并为一次核对、前端写作体验源码断言）；修正 `test_part8_theme_layout.py` 对顶栏按钮的旧断言；全套 pytest 370 passed；无头 Chrome 冒烟（新建第5章复用待写卡 → 改标题与正文 → 3 秒自动保存 → 排版 → 专注/Esc → Ctrl+S → 完成 → 重命名 → 删除 → 共享资料无 JSON）通过，截图在 `.workbuddy/shots/writing/`。

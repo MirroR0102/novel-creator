@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -11,6 +12,7 @@ from novel_assistant.chapter_history import (
     atomic_write_text,
     count_words,
     get_history_version,
+    latest_version_mtime,
     list_history,
 )
 from novel_assistant.conversations import load_status
@@ -29,6 +31,10 @@ TOC_NAME = "目录.md"
 CARD_SUFFIX = ".card.json"
 MAX_TARGET_WORDS = 10_000_000
 MAX_CHAPTER_BYTES = 2 * 1024 * 1024
+MAX_CHAPTER_TITLE_CHARS = 120
+# 自动保存很频繁：同一个历史版本窗口内只保留一个版本和一条改动记录，
+# 避免用户正常打字把之前的版本挤出最近 10 个历史版本。
+AUTOSAVE_SNAPSHOT_INTERVAL = 180.0
 
 
 class ChapterConflictError(WorkspaceError):
@@ -134,6 +140,57 @@ def _first_heading(content: str) -> str:
     return ""
 
 
+def _clean_title(title: str, *, required: bool = False) -> str:
+    """章节标题只允许单行文本，去掉首尾空白并限制长度。"""
+    if title is None:
+        title = ""
+    if not isinstance(title, str):
+        raise WorkspaceError("章节标题格式不正确")
+    cleaned = " ".join(title.replace("\r", " ").replace("\n", " ").split())
+    if len(cleaned) > MAX_CHAPTER_TITLE_CHARS:
+        raise WorkspaceError(f"章节标题最多 {MAX_CHAPTER_TITLE_CHARS} 个字符")
+    if required and not cleaned:
+        raise WorkspaceError("章节标题不能为空")
+    return cleaned
+
+
+def _heading_for(number: int, title: str) -> str:
+    """标题为空时用「第N章」；用户已经写了「第N章 …」时不重复加前缀。"""
+    if not title:
+        return f"第{number}章"
+    if re.match(rf"^第\s*{number}\s*章", title):
+        return title
+    return f"第{number}章 {title}"
+
+
+def _replace_heading(content: str, title: str) -> str:
+    """把正文第一行的一级标题替换成新标题；没有标题行时补在开头。"""
+    lines = content.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if line.strip().startswith("# "):
+            ending = "\n" if line.endswith("\n") else ""
+            lines[index] = f"# {title}{ending}"
+            return "".join(lines)
+    return f"# {title}\n\n" + content.lstrip("\n")
+
+
+def _save_result(folder: Path, safe: Path, content: str | None = None) -> dict:
+    """保存类接口的统一返回：章节信息与全书统计。"""
+    info = list_chapters(folder)
+    item = next((chapter for chapter in info["chapters"] if chapter["path"] == safe.as_posix()), None)
+    if item is None:
+        raise WorkspaceError("章节不存在或已被删除")
+    result = {
+        "chapter": item,
+        "count": info["count"],
+        "total_words": info["total_words"],
+        "target_words": info["target_words"],
+    }
+    if content is not None:
+        result["content"] = content
+    return result
+
+
 def _read_settings(folder: Path) -> dict:
     path = folder / SETTINGS_FILE
     if not path.exists():
@@ -218,9 +275,102 @@ def list_chapters(folder: Path) -> dict:
     }
 
 
-def save_chapter_content(folder: Path, relative: str, content: str, base_mtime: float | None = None,
-                         base_content: str | None = None) -> dict:
-    """手动编辑已有章节并写回原文件，返回更新后的章节与全书统计。"""
+def create_chapter(folder: Path, title: str = "") -> dict:
+    """新建空白章节：取下一章号；该章已有写作卡时沿用卡片的正文路径，保持联动。"""
+    ensure_novel_alive(folder)
+    cleaned = _clean_title(title)
+    if load_status(folder, "chapters").get("status") == "running":
+        raise ChapterConflictError("「分章节写作」智能体正在生成中，请等它完成后再新建章节")
+    info = list_chapters(folder)
+    number = info["next_number"]
+    card = next((item for item in info["cards"] if item.get("chapter") == number), None)
+    filename = card["filename"] if card else f"{CHAPTER_DIR}/第{number}章.md"
+    safe = _editable_chapter(filename)
+    path = folder / safe
+    content = f"# {_heading_for(number, cleaned)}\n\n"
+    with file_lock(folder, safe):
+        if path.exists():
+            raise ChapterConflictError("这一章已存在，请刷新页面后查看")
+        atomic_write_text(path, content)
+        append_changelog(folder, "用户", f"新建章节 {safe.as_posix()}")
+    return _save_result(folder, safe, content)
+
+
+def rename_chapter(folder: Path, relative: str, title: str, base_mtime: float | None = None) -> dict:
+    """修改章节标题（正文第一行标题），旧内容先存历史版本，正文其余部分不动。"""
+    ensure_novel_alive(folder)
+    cleaned = _clean_title(title, required=True)
+    safe = _editable_chapter(relative)
+    path = folder / safe
+    with file_lock(folder, safe):
+        if not path.exists() or not path.is_file():
+            raise WorkspaceError("章节不存在或已被删除")
+        if load_status(folder, "chapters").get("status") == "running":
+            raise ChapterConflictError("「分章节写作」智能体正在生成中，请等它完成后再重命名")
+        _ensure_base_mtime(path, base_mtime, "重命名")
+        existing = path.read_text(encoding="utf-8", errors="replace")
+        updated = _replace_heading(existing, cleaned)
+        if updated != existing:
+            note = snapshot_before_overwrite(folder, safe, existing, "manual")
+            atomic_write_text(path, updated)
+            append_changelog(folder, "用户", f"重命名章节 {safe.as_posix()}" + note)
+    return _save_result(folder, safe, updated)
+
+
+def delete_chapter(folder: Path, relative: str, base_mtime: float | None = None) -> dict:
+    """删除章节正文与对应写作卡；删除前保留一份历史版本，重新建同名章节仍可找回。"""
+    ensure_novel_alive(folder)
+    safe = _editable_chapter(relative)
+    path = folder / safe
+    removed_card = False
+    with file_lock(folder, safe):
+        if not path.exists() or not path.is_file():
+            raise WorkspaceError("章节不存在或已被删除")
+        if load_status(folder, "chapters").get("status") == "running":
+            raise ChapterConflictError("「分章节写作」智能体正在生成中，请等它完成后再删除")
+        _ensure_base_mtime(path, base_mtime, "删除")
+        existing = path.read_text(encoding="utf-8", errors="replace")
+        snapshot_before_overwrite(folder, safe, existing, "manual")
+        path.unlink()
+        number = chapter_number(safe.stem)
+        if number is not None:
+            from novel_assistant.chapter_cards import card_path
+
+            card_rel = card_path(number)
+            # 和自动核对写卡保持相同的加锁顺序（先正文、后卡片），避免互相覆盖。
+            with file_lock(folder, card_rel):
+                card_file = folder / card_rel
+                if card_file.is_file():
+                    card_file.unlink(missing_ok=True)
+                    removed_card = True
+        append_changelog(
+            folder,
+            "用户",
+            f"删除章节 {safe.as_posix()}" + ("（含写作卡）" if removed_card else ""),
+        )
+    info = list_chapters(folder)
+    return {
+        "deleted": safe.as_posix(),
+        "removed_card": removed_card,
+        "count": info["count"],
+        "total_words": info["total_words"],
+        "target_words": info["target_words"],
+    }
+
+
+def save_chapter_content(
+    folder: Path,
+    relative: str,
+    content: str,
+    base_mtime: float | None = None,
+    base_content: str | None = None,
+    autosave: bool = False,
+) -> dict:
+    """手动编辑已有章节并写回原文件，返回更新后的章节与全书统计。
+
+    autosave=True 表示编辑器自动保存：仍然做完整的冲突检查，但历史版本和
+    改动记录按 AUTOSAVE_SNAPSHOT_INTERVAL 节流，避免频繁打字刷掉历史版本。
+    """
     ensure_novel_alive(folder)
     _check_chapter_content(content)
     safe = _editable_chapter(relative)
@@ -235,19 +385,17 @@ def save_chapter_content(folder: Path, relative: str, content: str, base_mtime: 
         if base_content is not None and existing != base_content:
             raise ChapterConflictError("正文已更新，请保留草稿并刷新后重新修改")
         if existing != content:
-            note = snapshot_before_overwrite(folder, safe, existing, "manual")
-            atomic_write_text(path, content)
-            append_changelog(folder, "用户", f"手动编辑了 {safe.as_posix()}" + note)
-    info = list_chapters(folder)
-    item = next((chapter for chapter in info["chapters"] if chapter["path"] == safe.as_posix()), None)
-    if item is None:
-        raise WorkspaceError("章节不存在或已被删除")
-    return {
-        "chapter": item,
-        "count": info["count"],
-        "total_words": info["total_words"],
-        "target_words": info["target_words"],
-    }
+            save_version = True
+            if autosave:
+                latest = latest_version_mtime(folder, safe.as_posix())
+                save_version = latest is None or (time.time() - latest) >= AUTOSAVE_SNAPSHOT_INTERVAL
+            if save_version:
+                note = snapshot_before_overwrite(folder, safe, existing, "manual")
+                atomic_write_text(path, content)
+                append_changelog(folder, "用户", f"手动编辑了 {safe.as_posix()}" + note)
+            else:
+                atomic_write_text(path, content)
+    return _save_result(folder, safe)
 
 
 def _chapter_target(folder: Path, relative: str) -> Path:

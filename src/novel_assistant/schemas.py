@@ -298,6 +298,44 @@ class ChapterContentUpdate(BaseModel):
     content: str = Field(max_length=2_000_000)
     base_mtime: float | None = None
     base_content: str | None = Field(default=None, max_length=2_000_000)
+    # 编辑器自动保存：不触发章节卡自动核对，历史版本按时间节流。
+    autosave: bool = False
+
+
+class ChapterCreateRequest(BaseModel):
+    title: str = Field(default="", max_length=200)
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, value: str) -> str:
+        cleaned = " ".join(value.replace("\r", " ").replace("\n", " ").split())
+        if len(cleaned) > 120:
+            raise ValueError("章节标题最多 120 个字符")
+        return cleaned
+
+
+class ChapterRenameRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=300)
+    title: str = Field(min_length=1, max_length=200)
+    base_mtime: float | None = None
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, value: str) -> str:
+        cleaned = " ".join(value.replace("\r", " ").replace("\n", " ").split())
+        if not cleaned:
+            raise ValueError("章节标题不能为空")
+        if len(cleaned) > 120:
+            raise ValueError("章节标题最多 120 个字符")
+        return cleaned
+
+
+class ChapterDeleteResponse(BaseModel):
+    deleted: str
+    removed_card: bool = False
+    count: int
+    total_words: int
+    target_words: int = 0
 
 
 class ChapterRewriteRequest(BaseModel):
@@ -315,6 +353,10 @@ class ChapterSaveResponse(BaseModel):
     count: int
     total_words: int
     target_words: int = 0
+
+
+class ChapterCreateResponse(ChapterSaveResponse):
+    content: str
 
 
 class ChapterVersionItem(BaseModel):

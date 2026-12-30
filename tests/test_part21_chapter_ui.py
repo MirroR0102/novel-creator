@@ -70,7 +70,7 @@ def test_chapters_page_merges_cards_and_body_into_one_list():
     assert "chapterStatusMeta" in script
     assert 'id="chapter-cards"' not in script
     assert "wb-writing-cards" not in script
-    assert "chapterCardHtml(card, { open: !chapter })" in script
+    assert "chapterCardHtml(card, { open: !chapter, hasBody: Boolean(chapter) })" in script
     assert "open-next-card" in script
     assert "data-wb-chapter" in script
     # 卡片默认折叠、计划与实际结果并排展示。
@@ -78,7 +78,7 @@ def test_chapters_page_merges_cards_and_body_into_one_list():
     assert ".chapter-card-cols" in css
     assert ".chapter-item-side" in css
     assert "flex-direction: row" not in css
-    assert "novel-assistant-v36" in (WEB / "sw.js").read_text(encoding="utf-8")
+    assert "novel-assistant-v37" in (WEB / "sw.js").read_text(encoding="utf-8")
 
 
 def test_card_only_chapter_reader_has_placeholder_and_action():

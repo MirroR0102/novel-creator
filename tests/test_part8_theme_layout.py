@@ -81,7 +81,7 @@ def test_layout_changes_present_in_script_and_css():
     assert "Enter 发送 · Shift+Enter 换行" in script
     assert ".composer-foot" in css
     # 章节续写按钮在顶栏操作区
-    assert 'actions.innerHTML = `<button class="btn" id="continue-next"' in script
+    assert 'actions.innerHTML = `<button class="btn secondary" id="new-chapter" type="button">新建章节</button><button class="btn" id="continue-next"' in script
     assert "progress-bottom" in script
     assert ".progress-bottom" in css
     # 历史左右两栏

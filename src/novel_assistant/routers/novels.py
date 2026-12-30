@@ -17,10 +17,13 @@ from novel_assistant import chapters as chapters_module
 from novel_assistant.chapters import (
     ChapterConflictError,
     chapter_write_guard,
+    create_chapter,
+    delete_chapter,
     list_chapter_history,
     list_chapters,
     next_chapter_prompt,
     read_chapter_history,
+    rename_chapter,
     restore_chapter_history,
     save_chapter_content,
     save_chapter_settings,
@@ -58,8 +61,12 @@ from novel_assistant.schemas import (
     ChapterCardAction,
     ChapterContentUpdate,
     ChapterContinueResponse,
+    ChapterCreateRequest,
+    ChapterCreateResponse,
+    ChapterDeleteResponse,
     ChapterHistoryList,
     ChapterListPublic,
+    ChapterRenameRequest,
     ChapterRewriteRequest,
     ChapterRestoreRequest,
     ChapterRestoreResponse,
@@ -220,8 +227,12 @@ def _start_turn(
     return turn_id
 
 
-def _auto_backfill(request: Request, current_user, db: Session, folder: Path, relative: str) -> None:
-    """章节正文保存后自动核对写前计划；没有写作卡或未配置模型时静默跳过。"""
+def _auto_backfill(request: Request, current_user, db: Session, folder: Path, relative: str,
+                   *, autosave: bool = False) -> None:
+    """章节正文保存后自动核对写前计划；没有写作卡或未配置模型时静默跳过。
+
+    autosave=True 时使用静默期：等用户停止输入一段时间后再核对，避免边打字边调用模型。
+    """
     from novel_assistant import chapter_backfill, orchestrator
 
     try:
@@ -234,6 +245,8 @@ def _auto_backfill(request: Request, current_user, db: Session, folder: Path, re
             session_factory=request.app.state.session_factory,
             fernet=request.app.state.fernet,
             user_id=current_user.id,
+            quiet=chapter_backfill.AUTOSAVE_QUIET_SECONDS if autosave else 0.0,
+            mark_pending=not autosave,
         )
     except Exception:  # noqa: BLE001 自动核对不能影响正文保存
         logger.debug("安排章节自动核对失败：%s", relative, exc_info=True)
@@ -719,6 +732,66 @@ def get_chapters(
     raise HTTPException(status_code=500, detail="无法读取章节")
 
 
+@router.post("/{novel_id}/chapters", response_model=ChapterCreateResponse, status_code=status.HTTP_201_CREATED)
+def create_chapter_file(
+    novel_id: str,
+    payload: ChapterCreateRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """新建空白章节，让用户可以直接手动写作，不依赖智能体续写。"""
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        return create_chapter(_folder(request, current_user, novel), payload.title)
+    except ChapterConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message) from None
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    raise HTTPException(status_code=500, detail="无法新建章节")
+
+
+@router.post("/{novel_id}/chapters/rename", response_model=ChapterCreateResponse)
+def rename_chapter_file(
+    novel_id: str,
+    payload: ChapterRenameRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """修改章节标题；正文其余部分不动，旧内容进入历史版本。"""
+    novel = _owned_novel(novel_id, current_user, db)
+    folder = _folder(request, current_user, novel)
+    try:
+        saved = rename_chapter(folder, payload.path, payload.title, payload.base_mtime)
+    except ChapterConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message) from None
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    _auto_backfill(request, current_user, db, folder, payload.path)
+    return saved
+
+
+@router.delete("/{novel_id}/chapters", response_model=ChapterDeleteResponse)
+def delete_chapter_file(
+    novel_id: str,
+    request: Request,
+    path: str = Query(min_length=1, max_length=300),
+    base_mtime: float | None = Query(default=None, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """删除章节正文与对应写作卡，删除前保留一份历史版本。"""
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        return delete_chapter(_folder(request, current_user, novel), path, base_mtime)
+    except ChapterConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message) from None
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    raise HTTPException(status_code=500, detail="无法删除章节")
+
+
 @router.put("/{novel_id}/chapters/settings")
 def update_chapter_settings(
     novel_id: str,
@@ -777,12 +850,14 @@ def update_chapter_content(
             payload.content,
             payload.base_mtime,
             payload.base_content,
+            autosave=payload.autosave,
         )
     except ChapterConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message) from None
     except WorkspaceError as exc:
         _raise_workspace(exc)
-    _auto_backfill(request, current_user, db, folder, payload.path)
+    # 自动保存触发的核对会等用户停手一段时间再跑，避免边打字边调用模型。
+    _auto_backfill(request, current_user, db, folder, payload.path, autosave=payload.autosave)
     return saved
 
 
