@@ -956,7 +956,7 @@ async function renderMain(main) {
   else if (state.view === "workbench") await renderWorkbench(main.querySelector("#chat-body"));
   else if (state.view === "studio") await renderStudio(main.querySelector("#chat-body"));
   else if (state.view === "roundtable") await renderRoundtable(main.querySelector("#chat-body"));
-  else if (state.view === "custom") renderCustom(main.querySelector("#chat-body"));
+  else if (state.view === "custom") await renderCustom(main.querySelector("#chat-body"));
   else await renderChat(main.querySelector("#chat-body"));
 }
 
@@ -5610,9 +5610,49 @@ function studioReviewHtml(data) {
   `;
 }
 
-function renderCustom(body) {
+async function renderCustom(body) {
+  let templates = [];
+  try {
+    templates = await api("/api/agent-templates", { headers: authHeaders() });
+  } catch (err) {
+    setError(err.message);
+  }
+  if (!body.isConnected) return;
+  const registry = state.registries[state.novel.id] || { agents: [] };
+  const customAgents = (registry.agents || []).filter((item) => !item.builtin);
+  const publishedByAgent = new Map();
+  templates.forEach((item) => {
+    if (item.source === "user" && item.mine && item.source_novel_id === state.novel.id) {
+      publishedByAgent.set(item.source_agent_id, item);
+    }
+  });
+  const options = templates.map((item) => {
+    const label = `${item.name}（${item.source_label || (item.source === "system" ? "系统模板" : "用户发布")}）`;
+    return `<option value="${escapeHtml(item.id)}">${escapeHtml(label)}</option>`;
+  }).join("");
+  const publishRows = customAgents.length
+    ? customAgents.map((agent) => {
+        const published = publishedByAgent.get(agent.id);
+        return `<div class="publish-row">
+          <div>
+            <div class="publish-name">${escapeHtml(agent.name)}</div>
+            <div class="muted">${escapeHtml(agent.role || "")}</div>
+          </div>
+          ${published
+            ? `<button class="btn secondary small" type="button" data-unpublish="${escapeHtml(published.id)}">撤回发布</button>`
+            : `<button class="btn secondary small" type="button" data-publish="${escapeHtml(agent.id)}">发布</button>`}
+        </div>`;
+      }).join("")
+    : `<p class="muted">这本小说还没有自建子智能体。建好后可以在这里发布。</p>`;
   body.innerHTML = `
     <div class="panel-page form-page stack">
+      <label>从模板开始
+        <select id="template-pick">
+          <option value="">不使用模板，自己填写</option>
+          ${options}
+        </select>
+      </label>
+      <p class="set-note">模板会带出名称、职能和提示词，填入后仍可修改。系统模板和用户发布的模板在同一个列表里。</p>
       <div class="form-two">
         <label>名称<input id="custom-name" placeholder="例如：时间线" /></label>
         <label>职能<input id="custom-role" placeholder="例如：专门管理各章的时间线" /></label>
@@ -5627,8 +5667,21 @@ function renderCustom(body) {
       <div class="btn-row">
         <button class="btn" id="save-agent" type="button">保存子智能体</button>
       </div>
+      <div class="publish-block">
+        <div class="field-label">发布自己建好的子智能体</div>
+        <p class="set-note">发布后，别人可以把它复制到自己的小说里。之后你再修改或撤回，不影响已经复制出去的那一份。基础子智能体、正文和共享资料不会发布。</p>
+        ${publishRows}
+      </div>
     </div>
   `;
+  body.querySelector("#template-pick").addEventListener("change", (event) => {
+    const picked = templates.find((item) => item.id === event.target.value);
+    if (!picked) return;
+    body.querySelector("#custom-name").value = picked.name || "";
+    body.querySelector("#custom-role").value = picked.role || "";
+    body.querySelector("#custom-prompt").value = picked.prompt || "";
+    setError("");
+  });
   const genBtn = body.querySelector("#gen-prompt");
   genBtn.addEventListener("click", async () => {
     if (genBtn.disabled) return;
@@ -5672,6 +5725,40 @@ function renderCustom(body) {
       saveAgentBtn.disabled = false;
       setError(err.message);
     }
+  });
+  body.querySelectorAll("[data-publish]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        await api(`/api/agent-templates/novels/${state.novel.id}/agents/${button.dataset.publish}`, {
+          method: "POST",
+          headers: authHeaders(),
+        });
+        setError("");
+        showToast("已发布");
+        await renderCustom(body);
+      } catch (err) {
+        button.disabled = false;
+        setError(err.message);
+      }
+    });
+  });
+  body.querySelectorAll("[data-unpublish]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        await api(`/api/agent-templates/${button.dataset.unpublish}`, {
+          method: "DELETE",
+          headers: authHeaders(),
+        });
+        setError("");
+        showToast("已撤回发布");
+        await renderCustom(body);
+      } catch (err) {
+        button.disabled = false;
+        setError(err.message);
+      }
+    });
   });
 }
 

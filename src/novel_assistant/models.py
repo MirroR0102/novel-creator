@@ -74,3 +74,17 @@ class TrialUsage(Base):
     calls: Mapped[int] = mapped_column(nullable=False, default=0)
     chars: Mapped[int] = mapped_column(nullable=False, default=0)
 
+
+class PublishedAgent(Base):
+    __tablename__ = "published_agents"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    source_novel_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_agent_id: Mapped[str] = mapped_column(String(50), nullable=False)
+    name: Mapped[str] = mapped_column(String(50), nullable=False)
+    role: Mapped[str] = mapped_column(String(200), nullable=False)
+    prompt: Mapped[str] = mapped_column(String(8000), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+

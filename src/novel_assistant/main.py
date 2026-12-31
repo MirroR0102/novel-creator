@@ -9,7 +9,7 @@ from novel_assistant.cert_status import CertWatcher
 from novel_assistant.conversations import interrupt_unfinished_runs
 from novel_assistant.crypto import derive_fernet, load_or_create_encryption_key
 from novel_assistant.database import Base, ensure_schema, make_engine, make_session_factory, session_dependency
-from novel_assistant.routers import auth, health, llm, novels
+from novel_assistant.routers import auth, health, llm, novels, templates
 from novel_assistant.routers.novels import purge_pending_deletions
 from novel_assistant.rate_limit import (
     REGISTER_MAX_ATTEMPTS,
@@ -67,6 +67,7 @@ def create_app() -> FastAPI:
     app.include_router(auth.router)
     app.include_router(novels.router)
     app.include_router(llm.router)
+    app.include_router(templates.router)
 
     @app.get("/")
     def homepage() -> FileResponse:
