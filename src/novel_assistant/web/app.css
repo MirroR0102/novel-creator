@@ -1119,3 +1119,7 @@ body.focus-mode .editor-workspace { grid-template-columns: 1fr; }
   background: var(--panel);
   padding-top: 8px;
 }
+
+.trial-choice { display: flex; flex-direction: column; gap: 8px; }
+.trial-option { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.trial-option input { width: auto; }

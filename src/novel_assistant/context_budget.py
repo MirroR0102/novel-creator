@@ -117,6 +117,15 @@ def user_total_budget(db, user_id: str) -> int:
             if saved is not None:
                 model = str(getattr(saved, "model", "") or "")
                 tier = str(getattr(saved, "context_tier", "") or DEFAULT_TIER)
+            from novel_assistant.trial_llm import TRIAL_MODEL, trial_enabled
+
+            if (
+                saved is not None
+                and bool(getattr(saved, "prefer_trial", False))
+                and trial_enabled()
+            ):
+                model = TRIAL_MODEL
+                tier = DEFAULT_TIER
         except Exception:  # noqa: BLE001  预算只影响注入量，读设置失败不能影响对话
             model = ""
             tier = DEFAULT_TIER

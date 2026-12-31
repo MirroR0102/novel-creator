@@ -136,6 +136,10 @@ class LlmTestRequest(BaseModel):
     model: str | None = Field(default=None, max_length=200)
 
 
+class LlmTrialModeUpdate(BaseModel):
+    use_trial: bool
+
+
 class LlmSettingsUpdate(BaseModel):
     provider: str = Field(min_length=1, max_length=32)
     api_key: str | None = Field(default=None, max_length=500)
@@ -179,6 +183,7 @@ class LlmSettingsPublic(BaseModel):
     trial_daily_chars: int | None = None
     trial_remaining_calls: int | None = None
     trial_remaining_chars: int | None = None
+    prefer_trial: bool = False
 
 
 class ChatRequest(BaseModel):

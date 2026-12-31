@@ -356,12 +356,13 @@ def ensure_llm_ready(db: Session, fernet, user_id: str) -> LlmSettings | None:
             own_key = bool(decrypt_text(fernet, saved.api_key_encrypted).strip())
         except ValueError:
             own_key = False
-    if own_key:
+    from novel_assistant.trial_llm import quota_exhausted, trial_enabled, user_prefers_trial
+
+    prefers_trial = user_prefers_trial(db, user_id)
+    if own_key and not (trial_enabled() and prefers_trial):
         if saved is None or not (saved.model or "").strip():
             raise LlmError("not_configured", "请先保存大模型设置")
         return saved
-
-    from novel_assistant.trial_llm import quota_exhausted, trial_enabled
 
     if trial_enabled():
         if quota_exhausted(db, user_id):

@@ -57,6 +57,8 @@ class LlmSettings(Base):
     context_tier: Mapped[str] = mapped_column(
         String(16), nullable=False, default="auto", server_default="auto"
     )
+    # 已保存自己的 Key 时，用户仍可选择改用服务器试用模型。默认 False，继续用自己的 Key。
+    prefer_trial: Mapped[bool] = mapped_column(nullable=False, default=False, server_default="0")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
     owner: Mapped[User] = relationship(back_populates="llm_settings")

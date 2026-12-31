@@ -313,4 +313,4 @@ def test_frontend_writing_experience_and_styles():
         assert text in css, text
     assert "flex-direction: row" not in css
     assert "window.confirm" not in script
-    assert "novel-assistant-v49" in worker
+    assert "novel-assistant-v50" in worker

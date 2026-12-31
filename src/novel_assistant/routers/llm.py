@@ -6,13 +6,14 @@ from novel_assistant.deps import get_current_user, get_db
 from novel_assistant.llm_client import LlmError, list_remote_models, resolve_runtime_config, test_chat
 from novel_assistant.models import LlmSettings, User, utcnow
 from novel_assistant.providers import PROVIDERS, get_provider
-from novel_assistant.trial_llm import trial_status
+from novel_assistant.trial_llm import trial_enabled, trial_status, user_has_own_key
 from novel_assistant.schemas import (
     LlmModelsRequest,
     LlmModelsResponse,
     LlmProviderPublic,
     LlmSettingsPublic,
     LlmSettingsUpdate,
+    LlmTrialModeUpdate,
     LlmTestRequest,
 )
 
@@ -159,7 +160,42 @@ def save_settings(
         saved.api_key_suffix = suffix
         if payload.context_tier is not None:
             saved.context_tier = payload.context_tier
+        # 保存自己的 Key 表示改回使用自己的模型。
+        saved.prefer_trial = False
         saved.updated_at = utcnow()
     db.commit()
     db.refresh(saved)
+    return _settings_public(saved, trial_status(db, request.app.state.fernet, current_user.id))
+
+
+@router.put("/trial-mode", response_model=LlmSettingsPublic)
+def set_trial_mode(
+    payload: LlmTrialModeUpdate,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> LlmSettingsPublic:
+    saved = db.get(LlmSettings, current_user.id)
+    if payload.use_trial:
+        if not trial_enabled():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"code": "trial_unavailable", "message": "服务器试用模型暂不可用"},
+            )
+        if saved is not None:
+            saved.prefer_trial = True
+            saved.updated_at = utcnow()
+            db.commit()
+            db.refresh(saved)
+    else:
+        if not user_has_own_key(db, request.app.state.fernet, current_user.id):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"code": "own_key_required", "message": "请先保存自己的 API Key"},
+            )
+        if saved is not None and bool(getattr(saved, "prefer_trial", False)):
+            saved.prefer_trial = False
+            saved.updated_at = utcnow()
+            db.commit()
+            db.refresh(saved)
     return _settings_public(saved, trial_status(db, request.app.state.fernet, current_user.id))
