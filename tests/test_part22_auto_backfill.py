@@ -199,4 +199,4 @@ def test_frontend_only_shows_retry_after_failed_and_polls_status():
     assert "重新核对" in script
     assert "scheduleChapterRefresh" in script
     assert "正在自动核对正文" in script
-    assert "novel-assistant-v45" in (WEB / "sw.js").read_text(encoding="utf-8")
+    assert "novel-assistant-v46" in (WEB / "sw.js").read_text(encoding="utf-8")

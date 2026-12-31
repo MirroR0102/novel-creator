@@ -260,7 +260,7 @@ textarea { min-height: 160px; resize: vertical; line-height: 1.6; }
 .btn.ghost { background: transparent; color: var(--ink-soft); border: 1px solid transparent; font-weight: 500; }
 .btn.ghost:hover { background: var(--hover); color: var(--ink); border-color: transparent; }
 .btn.small { padding: 7px 10px; font-size: 13px; border-radius: 8px; }
-.btn:disabled { opacity: 0.5; cursor: wait; }
+.btn:disabled { opacity: 0.5; cursor: default; }
 .error { color: var(--danger); min-height: 1.2em; }
 
 .shell { display: grid; grid-template-columns: 264px 1fr; grid-template-rows: minmax(0, 1fr); height: 100%; min-height: 0; overflow: hidden; }
