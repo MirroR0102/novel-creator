@@ -43,6 +43,7 @@ const state = {
   roundtablePollTimer: null,
   roundtableSig: "",
   roundtableInterjectDraft: "",
+  roundtableOpenedFromHistory: false,
 };
 
 const THEME_KEY = "theme";
@@ -416,6 +417,7 @@ function resetAppState() {
   state.roundtableData = null;
   state.roundtableSig = "";
   state.roundtableInterjectDraft = "";
+  state.roundtableOpenedFromHistory = false;
   state.novels = [];
   state.registries = {};
   state.expandedId = "";
@@ -604,6 +606,7 @@ function renderSidebar(sidebar) {
         if (!(await selectNovel(novel.id, state.agentId, false))) return;
         state.view = "roundtable";
         state.roundtableSelected = "";
+        state.roundtableOpenedFromHistory = false;
         await renderShell();
       });
       sub.appendChild(roundtableBtn);
@@ -2480,6 +2483,9 @@ function writeEditorPrefs(prefs) {
 
 function applyEditorPrefs(wrap, prefs) {
   if (!wrap) return;
+  const host = wrap.closest(".editor-main") || wrap;
+  host.style.setProperty("--ed-size", `${prefs.fontSize}px`);
+  host.style.setProperty("--ed-line", String(prefs.lineHeight));
   wrap.style.setProperty("--ed-size", `${prefs.fontSize}px`);
   wrap.style.setProperty("--ed-line", String(prefs.lineHeight));
   wrap.classList.remove("paper-paper", "paper-white", "paper-night");
@@ -2745,51 +2751,60 @@ function renderChapterEditor(body, info, path) {
             .join("")}
         </div>
       </div>
-      <div class="chapter-editor" id="chapter-editor-wrap">
-        <input id="chapter-title-input" class="chapter-title-input" type="text" maxlength="120" value="${escapeHtml(split.title || chapter.name)}" placeholder="章节标题，例如：第1章 启程" aria-label="章节标题" />
-                <div class="writing-toolbar" id="writing-toolbar" role="toolbar" aria-label="写作工具">
-          <button type="button" class="btn ghost small" data-md="bold" title="加粗（Markdown）">加粗</button>
-          <button type="button" class="btn ghost small" data-md="italic" title="斜体（Markdown）">斜体</button>
-          <button type="button" class="btn ghost small" data-md="heading" title="插入二级标题">标题</button>
-          <button type="button" class="btn ghost small" data-md="hr" title="插入分隔线">分隔线</button>
-          <button type="button" class="btn ghost small" data-md="quote" title="插入引用">引用</button>
-          <span class="toolbar-sep" aria-hidden="true"></span>
-          <button type="button" class="btn ghost small" id="find-toggle" aria-expanded="false">查找</button>
-          <button type="button" class="btn ghost small" id="visual-toggle" aria-pressed="true">源码</button>
+      <div class="editor-workspace">
+        <div class="editor-main">
+          <input id="chapter-title-input" class="chapter-title-input" type="text" maxlength="120" value="${escapeHtml(split.title || chapter.name)}" placeholder="章节标题，例如：第1章 启程" aria-label="章节标题" />
+          <div class="writing-toolbar" id="writing-toolbar" role="toolbar" aria-label="写作工具">
+            <button type="button" class="btn ghost small" data-md="bold" title="加粗（Markdown）">加粗</button>
+            <button type="button" class="btn ghost small" data-md="italic" title="斜体（Markdown）">斜体</button>
+            <button type="button" class="btn ghost small" data-md="heading" title="插入二级标题">标题</button>
+            <button type="button" class="btn ghost small" data-md="hr" title="插入分隔线">分隔线</button>
+            <button type="button" class="btn ghost small" data-md="quote" title="插入引用">引用</button>
+            <span class="toolbar-sep" aria-hidden="true"></span>
+            <button type="button" class="btn ghost small" id="find-toggle" aria-expanded="false">查找</button>
+            <button type="button" class="btn ghost small" id="visual-toggle" aria-pressed="true">源码</button>
+          </div>
+          <div class="editor-findbar" id="editor-findbar" hidden>
+            <input id="find-input" type="search" placeholder="查找…" aria-label="查找" />
+            <input id="replace-input" type="search" placeholder="替换为…" aria-label="替换为" />
+            <button type="button" class="btn secondary small" id="find-next">下一个</button>
+            <button type="button" class="btn secondary small" id="replace-one">替换</button>
+            <button type="button" class="btn secondary small" id="replace-all">全部替换</button>
+            <span class="muted" id="find-count"></span>
+          </div>
+          <div class="chapter-editor" id="chapter-editor-wrap">
+            <div class="editor-scroll" id="editor-scroll">
+              <textarea id="chapter-editor" class="chapter-source" spellcheck="false" placeholder="章节正文…" hidden></textarea>
+              <div id="chapter-visual" class="chapter-visual" contenteditable="true" role="textbox" aria-multiline="true" aria-label="章节正文" spellcheck="false"></div>
+            </div>
+          </div>
+          <div class="chapter-editor-meta muted">
+            <span id="editor-words"></span>
+            <span>正文会自动保存到 ${escapeHtml(chapter.name)}.md；手动保存或完成编辑后更新字数、进度与写作卡核对。</span>
+          </div>
+          <div class="error" data-error></div>
         </div>
-        <div class="editor-findbar" id="editor-findbar" hidden>
-          <input id="find-input" type="search" placeholder="查找…" aria-label="查找" />
-          <input id="replace-input" type="search" placeholder="替换为…" aria-label="替换为" />
-          <button type="button" class="btn secondary small" id="find-next">下一个</button>
-          <button type="button" class="btn secondary small" id="replace-one">替换</button>
-          <button type="button" class="btn secondary small" id="replace-all">全部替换</button>
-          <span class="muted" id="find-count"></span>
-        </div>
-        <textarea id="chapter-editor" class="chapter-source" spellcheck="false" placeholder="章节正文…" hidden></textarea>
-        <div id="chapter-visual" class="chapter-visual" contenteditable="true" role="textbox" aria-multiline="true" aria-label="章节正文" spellcheck="false"></div>
-        <div class="chapter-editor-meta muted">
-          <span id="editor-words"></span>
-          <span>正文会自动保存到 ${escapeHtml(chapter.name)}.md；手动保存或完成编辑后更新字数、进度与写作卡核对。</span>
-        </div>
-        <div class="error" data-error></div>
+
+        <aside class="rewrite-panel" aria-label="选区改稿">
+          <h3 class="rewrite-title">选区改稿</h3>
+          <p class="muted">在正文中选中文字，再输入改稿要求。采纳只修改草稿，保存后进入既有版本历史。</p>
+          <textarea id="rewrite-instruction" maxlength="2000" rows="3" placeholder="例如：保留情节，加强动作描写"></textarea>
+          <div class="row rewrite-actions">
+            <button class="btn secondary" id="rewrite-start" type="button">改写选区</button>
+            <button class="btn secondary" id="rewrite-stop" type="button" disabled>停止生成</button>
+            <button class="btn secondary" id="rewrite-discard" type="button">放弃建议</button>
+            <button class="btn" id="rewrite-accept" type="button" disabled>采纳到草稿</button>
+          </div>
+          <p id="rewrite-status" role="status"></p>
+          <div class="rewrite-comparison" hidden>
+            <section><h4>原文</h4><pre id="rewrite-original"></pre></section>
+            <section><h4>改稿建议</h4><pre id="rewrite-result"></pre></section>
+          </div>
+        </aside>
       </div>
-      <section class="rewrite-panel">
-        <p class="muted">在正文中选中文字，再输入改稿要求。采纳只修改草稿，保存后进入既有版本历史。</p>
-        <textarea id="rewrite-instruction" maxlength="2000" rows="2" placeholder="例如：保留情节，加强动作描写"></textarea>
-        <div class="row">
-          <button class="btn secondary" id="rewrite-start" type="button">改写选区</button>
-          <button class="btn secondary" id="rewrite-stop" type="button" disabled>停止生成</button>
-          <button class="btn secondary" id="rewrite-discard" type="button">放弃建议</button>
-          <button class="btn" id="rewrite-accept" type="button" disabled>采纳到草稿</button>
-        </div>
-        <p id="rewrite-status" role="status"></p>
-        <div class="rewrite-comparison" hidden>
-          <section><h4>原文</h4><pre id="rewrite-original"></pre></section>
-          <section><h4>改稿建议</h4><pre id="rewrite-result"></pre></section>
-        </div>
-      </section>
     </div>
   `;
+
   const page = body.querySelector(".editor-page");
   const editor = body.querySelector("#chapter-editor");
   const titleInput = body.querySelector("#chapter-title-input");
@@ -4676,8 +4691,16 @@ function paintRoundtable(body, data) {
   const running = Boolean(data.running);
   const agents = data.agents || [];
   const limits = data.limits || {};
-  const selected = sessions.find((item) => item.id === state.roundtableSelected) || sessions[0] || null;
-  if (selected) state.roundtableSelected = selected.id;
+  const runningSession = sessions.find((item) => item.status === "running" || item.status === "stopping") || null;
+  let selected = sessions.find((item) => item.id === state.roundtableSelected) || null;
+  if (!selected && runningSession) {
+    selected = runningSession;
+    state.roundtableSelected = runningSession.id;
+    state.roundtableOpenedFromHistory = false;
+  }
+  const openedFromHistory = Boolean(state.roundtableOpenedFromHistory);
+  const showDetail = Boolean(selected && (selected.status === "running" || selected.status === "stopping" || openedFromHistory));
+  const showActions = Boolean(showDetail && openedFromHistory && selected && selected.summary);
 
   const defaultAgents = ["outline", "world", "characters"].filter((id) => agents.some((agent) => agent.id === id));
   const checkedIds = defaultAgents.length >= 2 ? defaultAgents : agents.slice(0, 3).map((agent) => agent.id);
@@ -4777,11 +4800,11 @@ function paintRoundtable(body, data) {
           <div class="rt-summary-col"><h4>分歧</h4>${listHtml(summary.disagreements)}</div>
           <div class="rt-summary-col"><h4>下一步</h4>${listHtml(summary.actions)}</div>
         </div>
-        <div class="rt-summary-actions">
+        ${showActions ? `<div class="rt-summary-actions">
           <button class="btn" id="rt-to-main" type="button">交给主智能体执行</button>
           <button class="btn secondary" id="rt-adopt" type="button"${selected.adopted_at ? " disabled" : ""}>${selected.adopted_at ? "已采纳为决议" : "采纳为决议"}</button>
           <span class="muted rt-adopted">${selected.adopted_at ? `已于 ${escapeHtml(selected.adopted_at)} 写入改动记录` : "「采纳为决议」会把结论写进改动记录，后续对话的智能体都能读到。"}</span>
-        </div>
+        </div>` : ""}
       </section>`
     : "";
   const progressLine =
@@ -4798,7 +4821,7 @@ function paintRoundtable(body, data) {
         <div class="error" data-rt-interject-error></div>`
       : "";
   const errorLine = selected && selected.error ? `<div class="error">${escapeHtml(selected.error)}</div>` : "";
-  const detailHtml = selected
+  const detailHtml = showDetail && selected
     ? `
       <section class="rt-detail">
         <div class="rt-detail-head">
@@ -4808,14 +4831,17 @@ function paintRoundtable(body, data) {
               .map((item) => escapeHtml(item.name || item.id))
               .join("、")}</div>
           </div>
-          <span class="rt-status ${escapeHtml(selected.status || "")}">${escapeHtml(ROUNDTABLE_STATUS_LABELS[selected.status] || selected.status || "")}</span>
+          <div class="rt-detail-tools">
+            <span class="rt-status ${escapeHtml(selected.status || "")}">${escapeHtml(ROUNDTABLE_STATUS_LABELS[selected.status] || selected.status || "")}</span>
+            ${openedFromHistory ? `<button class="btn ghost small" id="rt-close-detail" type="button">收起</button>` : ""}
+          </div>
         </div>
         ${progressLine}${errorLine}
         ${interjectBox}
         ${statementHtml || (selected.status === "running" ? "" : '<div class="muted">本次会议没有发言记录。</div>')}
         ${summaryHtml}
       </section>`
-    : `<div class="studio-empty"><div class="studio-empty-title">还没有会议记录</div><p class="muted studio-empty-hint">填写议题、选择参与的智能体和轮数，开始第一场圆桌会议。</p></div>`;
+    : "";
 
   const historyHtml = sessions.length
     ? sessions
@@ -4836,11 +4862,11 @@ function paintRoundtable(body, data) {
         <div class="section-head"><h3>圆桌会议</h3><span class="muted">多位子智能体分轮发言，主智能体汇总共识与分歧</span></div>
         ${formHtml}
       </section>
-      ${detailHtml}
       <section class="rt-history">
-        <div class="section-head"><h3>历史会议</h3><span class="muted">最近 ${sessions.length} 场</span></div>
+        <div class="section-head"><h3>历史会议</h3><span class="muted">点开查看详情；最近 ${sessions.length} 场</span></div>
         <div class="rt-session-list">${historyHtml}</div>
       </section>
+      ${detailHtml}
     </div>
   `;
   body.scrollTop = scrollTop;
@@ -4889,6 +4915,7 @@ function paintRoundtable(body, data) {
           body: JSON.stringify({ topic, agents: picked, rounds }),
         });
         state.roundtableSelected = res.session_id || "";
+        state.roundtableOpenedFromHistory = false;
         await renderRoundtable(body);
       } catch (err) {
         startBtn.disabled = false;
@@ -4988,10 +5015,25 @@ function paintRoundtable(body, data) {
   }
   body.querySelectorAll("[data-rt-session]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.roundtableSelected = btn.dataset.rtSession || "";
+      const id = btn.dataset.rtSession || "";
+      if (state.roundtableOpenedFromHistory && state.roundtableSelected === id) {
+        state.roundtableOpenedFromHistory = false;
+        if (!(runningSession && runningSession.id === id)) state.roundtableSelected = "";
+      } else {
+        state.roundtableSelected = id;
+        state.roundtableOpenedFromHistory = true;
+      }
       paintRoundtable(body, state.roundtableData || data);
     });
   });
+  const closeDetail = body.querySelector("#rt-close-detail");
+  if (closeDetail) {
+    closeDetail.addEventListener("click", () => {
+      state.roundtableOpenedFromHistory = false;
+      if (!(runningSession && selected && runningSession.id === selected.id)) state.roundtableSelected = "";
+      paintRoundtable(body, state.roundtableData || data);
+    });
+  }
   state.roundtableSig = roundtableSignature(data);
   scheduleRoundtableRefresh(running);
 }

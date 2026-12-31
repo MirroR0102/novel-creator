@@ -1,4 +1,4 @@
-﻿const CACHE = "novel-assistant-v44" + "-chapter-cards-v1-rewrite-v1";
+﻿const CACHE = "novel-assistant-v45" + "-chapter-cards-v1-rewrite-v1";
 const ASSETS = ["/", "/app.css", "/app.js", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (event) => {

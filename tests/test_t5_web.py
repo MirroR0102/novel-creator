@@ -34,6 +34,41 @@ def _create_novel(client, token: str, title: str = "网页测试小说"):
     return response.json()
 
 
+
+def _export_download(client, novel_id: str, token: str, *, format: str = "txt", part: str | None = None, timeout: float = 30.0):
+    """Async export helper."""
+    import time
+
+    params = {"format": format}
+    if part:
+        params["part"] = part
+    started = client.post(
+        f"/api/novels/{novel_id}/export",
+        headers=auth_header(token),
+        params=params,
+    )
+    assert started.status_code == 202, started.text
+    job_id = started.json()["job_id"]
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        status = client.get(
+            f"/api/novels/{novel_id}/export/{job_id}/status",
+            headers=auth_header(token),
+        )
+        assert status.status_code == 200, status.text
+        last = status.json()
+        if last.get("status") == "done" and last.get("download_ready"):
+            return client.get(
+                f"/api/novels/{novel_id}/export/{job_id}/download",
+                headers=auth_header(token),
+            )
+        if last.get("status") in {"error", "failed", "cancelled"}:
+            raise AssertionError(f"export failed: {last}")
+        time.sleep(0.05)
+    raise AssertionError(f"export timeout: {last}")
+
+
 def test_homepage_serves_web_app(client):
     response = client.get("/")
     assert response.status_code == 200
@@ -82,11 +117,7 @@ def test_export_txt_contains_chinese_content(client):
         headers=auth_header(token),
         json={"content": "主角：林夏", "actor": "人物设定", "summary": "写入林夏"},
     )
-    response = client.get(
-        f"/api/novels/{novel['id']}/export",
-        headers=auth_header(token),
-        params={"format": "txt"},
-    )
+    response = _export_download(client, novel['id'], token, format="txt")
     assert response.status_code == 200
     text = response.content.decode("utf-8")
     assert "导出之书" in text
@@ -102,11 +133,7 @@ def test_export_docx_is_valid_word_file(client):
         headers=auth_header(token),
         json={"content": "主线：寻找星门", "actor": "大纲", "summary": "写入大纲"},
     )
-    response = client.get(
-        f"/api/novels/{novel['id']}/export",
-        headers=auth_header(token),
-        params={"format": "docx"},
-    )
+    response = _export_download(client, novel['id'], token, format="docx")
     assert response.status_code == 200
     assert response.content[:2] == b"PK"
     with ZipFile(BytesIO(response.content)) as archive:
@@ -123,16 +150,8 @@ def test_export_md_matches_txt_content(client):
         headers=auth_header(token),
         json={"content": "# 大纲\n\n**重点**情节。", "actor": "用户", "summary": "写入大纲"},
     )
-    txt = client.get(
-        f"/api/novels/{novel['id']}/export",
-        headers=auth_header(token),
-        params={"format": "txt"},
-    )
-    md = client.get(
-        f"/api/novels/{novel['id']}/export",
-        headers=auth_header(token),
-        params={"format": "md"},
-    )
+    txt = _export_download(client, novel['id'], token, format="txt")
+    md = _export_download(client, novel['id'], token, format="md")
     assert txt.status_code == 200
     assert md.status_code == 200
     assert "markdown" in (md.headers.get("content-type") or "")
@@ -144,7 +163,7 @@ def test_import_and_export_require_login(client):
     token = _login(client)
     novel = _create_novel(client, token)
     assert client.post(f"/api/novels/{novel['id']}/import").status_code == 401
-    assert client.get(f"/api/novels/{novel['id']}/export", params={"format": "txt"}).status_code == 401
+    assert client.post(f"/api/novels/{novel['id']}/export", params={"format": "txt"}).status_code == 401
 
 
 def test_requirements_include_python_docx():
@@ -245,11 +264,7 @@ def test_export_docx_heading_structure(client):
 
     token = _login(client, "docxexport")
     novel = _create_novel(client, token, "导出 Word")
-    response = client.get(
-        f"/api/novels/{novel['id']}/export",
-        headers=auth_header(token),
-        params={"format": "docx"},
-    )
+    response = _export_download(client, novel['id'], token, format="docx")
     assert response.status_code == 200
     document = Document(BytesIO(response.content))
     headings = [p.text for p in document.paragraphs if p.style.name.startswith("Heading") or p.style.name == "Title"]
@@ -260,11 +275,7 @@ def test_export_docx_heading_structure(client):
 def test_export_then_import_round_trip_keeps_headings(client):
     token = _login(client, "docxround")
     novel = _create_novel(client, token, "往返测试")
-    exported = client.get(
-        f"/api/novels/{novel['id']}/export",
-        headers=auth_header(token),
-        params={"format": "docx"},
-    )
+    exported = _export_download(client, novel['id'], token, format="docx")
     assert exported.status_code == 200
     response = client.post(
         f"/api/novels/{novel['id']}/import",
@@ -308,11 +319,7 @@ def test_export_pdf_embeds_chinese_font_and_paginates(client):
         headers=auth_header(token),
         json={"content": "# 第一章 雪夜\n\n" + _long_outline(), "actor": "大纲", "summary": "写入大纲"},
     )
-    response = client.get(
-        f"/api/novels/{novel['id']}/export",
-        headers=auth_header(token),
-        params={"format": "pdf"},
-    )
+    response = _export_download(client, novel['id'], token, format="pdf")
     assert response.status_code == 200
     assert response.headers["content-type"] == "application/pdf"
     body = response.content
@@ -415,11 +422,7 @@ def test_export_pdf_supports_single_chapter(client):
         headers=auth_header(token),
         json={"content": "# 第一章 启程\n\n林夏出发了。", "actor": "分章节写作", "summary": "写入第一章"},
     )
-    response = client.get(
-        f"/api/novels/{novel['id']}/export",
-        headers=auth_header(token),
-        params={"format": "pdf", "part": "章节/第一章.md"},
-    )
+    response = _export_download(client, novel['id'], token, format="pdf", part="章节/第一章.md")
     assert response.status_code == 200
     assert response.content.startswith(b"%PDF")
 
@@ -436,19 +439,37 @@ def test_pdf_font_subset_covers_common_chinese():
 
 
 def test_pdf_font_is_not_tracked_and_env_missing_font_is_readable(client, monkeypatch, tmp_path: Path):
-    """字体不在 git 里；环境变量指错时导出给出可读的中文提示（503，不是 500 或方块）。"""
+    """Font missing path."""
+    import time
+
     source = (ROOT / ".gitignore").read_text(encoding="utf-8")
     assert "src/novel_assistant/assets/*.ttf" in source
     monkeypatch.setenv("NOVEL_PDF_FONT", str(tmp_path / "missing-font.ttf"))
     token = _login(client, "pdffont")
-    novel = _create_novel(client, token, "缺字体")
-    response = client.get(
+    novel = _create_novel(client, token, "missing-font")
+    started = client.post(
         f"/api/novels/{novel['id']}/export",
         headers=auth_header(token),
         params={"format": "pdf"},
     )
-    assert response.status_code == 503
-    detail = response.json()["detail"]
+    assert started.status_code == 202, started.text
+    job_id = started.json()["job_id"]
+    detail = ""
+    for _ in range(200):
+        status = client.get(
+            f"/api/novels/{novel['id']}/export/{job_id}/status",
+            headers=auth_header(token),
+        )
+        assert status.status_code == 200
+        payload = status.json()
+        st = payload.get("status")
+        if st in {"error", "failed"}:
+            detail = str(payload.get("error") or payload.get("message") or payload.get("detail") or "")
+            break
+        if st == "done":
+            raise AssertionError("should fail without font")
+        time.sleep(0.05)
+    assert detail, "no error detail"
     assert "字体" in detail
     assert "NOVEL_PDF_FONT" in detail
 

@@ -38,16 +38,7 @@ from novel_assistant.conversations import (
 )
 from novel_assistant.deps import get_current_user, get_db
 from novel_assistant import export_jobs
-from novel_assistant.export_files import (
-    DocxParseError,
-    PdfFontMissingError,
-    build_docx,
-    build_md,
-    build_pdf,
-    build_txt,
-    decode_upload,
-    parse_docx,
-)
+from novel_assistant.export_files import DocxParseError, decode_upload, parse_docx
 from novel_assistant.llm_client import LlmError, ensure_llm_ready
 from novel_assistant.models import Novel, User, utcnow
 from novel_assistant.orchestrator import (
@@ -1265,42 +1256,3 @@ def export_job_download(
     headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"}
     return Response(content=payload, media_type=media, headers=headers)
 
-
-# 兼容旧前端：同步导出仍可用，但新页面应走后台任务。
-@router.get("/{novel_id}/export")
-def export_novel_legacy(
-    novel_id: str,
-    request: Request,
-    format: str = Query(default="txt"),
-    part: str = Query(default="all"),
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-) -> Response:
-    novel = _owned_novel(novel_id, current_user, db)
-    folder = _folder(request, current_user, novel)
-    chosen = None if part == "all" else part
-    try:
-        if format == "txt":
-            payload = build_txt(folder, novel.title, chosen)
-            media = "text/plain; charset=utf-8"
-            filename = f"{novel.title}.txt"
-        elif format == "md":
-            payload = build_md(folder, novel.title, chosen)
-            media = "text/markdown; charset=utf-8"
-            filename = f"{novel.title}.md"
-        elif format == "docx":
-            payload = build_docx(folder, novel.title, chosen)
-            media = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-            filename = f"{novel.title}.docx"
-        elif format == "pdf":
-            payload = build_pdf(folder, novel.title, chosen)
-            media = "application/pdf"
-            filename = f"{novel.title}.pdf"
-        else:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="只支持导出 txt、md、Word 或 PDF")
-    except FileNotFoundError:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="要导出的部分不存在") from None
-    except PdfFontMissingError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=exc.message) from None
-    headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"}
-    return Response(content=payload, media_type=media, headers=headers)

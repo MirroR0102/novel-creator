@@ -459,4 +459,4 @@ def test_frontend_roundtable_page_and_styles():
         assert needle in css
     assert "flex-direction: row" not in css
     worker = (WEB / "sw.js").read_text(encoding="utf-8")
-    assert "novel-assistant-v44" in worker
+    assert "novel-assistant-v45" in worker
