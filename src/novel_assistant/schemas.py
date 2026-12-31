@@ -172,6 +172,13 @@ class LlmSettingsPublic(BaseModel):
     model: str | None = None
     api_key_masked: str | None = None
     context_tier: str = "auto"
+    trial_available: bool = False
+    using_trial: bool = False
+    trial_model: str | None = None
+    trial_daily_calls: int | None = None
+    trial_daily_chars: int | None = None
+    trial_remaining_calls: int | None = None
+    trial_remaining_chars: int | None = None
 
 
 class ChatRequest(BaseModel):

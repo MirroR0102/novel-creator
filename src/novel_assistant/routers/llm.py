@@ -6,6 +6,7 @@ from novel_assistant.deps import get_current_user, get_db
 from novel_assistant.llm_client import LlmError, list_remote_models, resolve_runtime_config, test_chat
 from novel_assistant.models import LlmSettings, User, utcnow
 from novel_assistant.providers import PROVIDERS, get_provider
+from novel_assistant.trial_llm import trial_status
 from novel_assistant.schemas import (
     LlmModelsRequest,
     LlmModelsResponse,
@@ -25,9 +26,10 @@ def _raise_llm(error: LlmError) -> None:
     )
 
 
-def _settings_public(row: LlmSettings | None) -> LlmSettingsPublic:
+def _settings_public(row: LlmSettings | None, trial: dict | None = None) -> LlmSettingsPublic:
+    extra = trial or {}
     if row is None:
-        return LlmSettingsPublic(configured=False)
+        return LlmSettingsPublic(configured=False, **extra)
     return LlmSettingsPublic(
         configured=True,
         provider=row.provider,
@@ -35,6 +37,7 @@ def _settings_public(row: LlmSettings | None) -> LlmSettingsPublic:
         model=row.model,
         api_key_masked=mask_api_key(row.api_key_suffix),
         context_tier=getattr(row, "context_tier", "auto") or "auto",
+        **extra,
     )
 
 
@@ -45,10 +48,14 @@ def list_providers(_current_user: User = Depends(get_current_user)) -> list[dict
 
 @router.get("/settings", response_model=LlmSettingsPublic)
 def get_settings(
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> LlmSettingsPublic:
-    return _settings_public(db.get(LlmSettings, current_user.id))
+    return _settings_public(
+        db.get(LlmSettings, current_user.id),
+        trial_status(db, request.app.state.fernet, current_user.id),
+    )
 
 
 @router.post("/models", response_model=LlmModelsResponse)
@@ -155,4 +162,4 @@ def save_settings(
         saved.updated_at = utcnow()
     db.commit()
     db.refresh(saved)
-    return _settings_public(saved)
+    return _settings_public(saved, trial_status(db, request.app.state.fernet, current_user.id))

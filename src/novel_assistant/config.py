@@ -44,6 +44,10 @@ class Settings(BaseSettings):
     llm_allowed_hosts: str = ""
     # 是否开放注册；设为 false 时只保留已有账号登录，不引入邀请码。
     allow_registration: bool = True
+    # 服务器端试用模型。Key 只从环境变量读取，不返回给前端。留空则不启用试用。
+    trial_llm_api_key: str = ""
+    trial_llm_daily_calls: int = 30
+    trial_llm_daily_chars: int = 30000
 
     def allowed_llm_hosts(self) -> list[str]:
         return [item.strip() for item in self.llm_allowed_hosts.replace(";", ",").split(",") if item.strip()]

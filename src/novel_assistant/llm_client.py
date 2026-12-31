@@ -348,17 +348,28 @@ def resolve_runtime_config(
     return resolved_provider, resolved_key, resolved_base, resolved_model
 
 
-def ensure_llm_ready(db: Session, fernet, user_id: str) -> LlmSettings:
+def ensure_llm_ready(db: Session, fernet, user_id: str) -> LlmSettings | None:
     saved = db.get(LlmSettings, user_id)
-    if saved is None or not (saved.api_key_encrypted or "").strip() or not (saved.model or "").strip():
-        raise LlmError("not_configured", "请先保存大模型设置")
-    try:
-        api_key = decrypt_text(fernet, saved.api_key_encrypted)
-    except ValueError as exc:
-        raise LlmError("not_configured", "请先保存大模型设置") from exc
-    if not api_key.strip():
-        raise LlmError("not_configured", "请先保存大模型设置")
-    return saved
+    own_key = False
+    if saved is not None and (saved.api_key_encrypted or "").strip():
+        try:
+            own_key = bool(decrypt_text(fernet, saved.api_key_encrypted).strip())
+        except ValueError:
+            own_key = False
+    if own_key:
+        if saved is None or not (saved.model or "").strip():
+            raise LlmError("not_configured", "请先保存大模型设置")
+        return saved
+
+    from novel_assistant.trial_llm import quota_exhausted, trial_enabled
+
+    if trial_enabled():
+        if quota_exhausted(db, user_id):
+            from novel_assistant.trial_llm import QUOTA_MESSAGE
+
+            raise LlmError("trial_quota_exceeded", QUOTA_MESSAGE)
+        return None
+    raise LlmError("not_configured", "请先保存大模型设置")
 
 
 def complete_for_user(
@@ -377,20 +388,41 @@ def complete_for_user(
     命中后抛出 TurnCancelled，让本轮尽快收尾；非流式调用只能在请求前后检查。
     """
     saved = ensure_llm_ready(db, fernet, user_id)
-    encrypted = saved.api_key_encrypted
-    base_url = saved.base_url
-    model = saved.model
+    using_trial = saved is None
+    if using_trial:
+        from novel_assistant.trial_llm import TRIAL_BASE_URL, TRIAL_MODEL, trial_api_key
+
+        encrypted = ""
+        base_url = TRIAL_BASE_URL
+        model = TRIAL_MODEL
+        api_key = trial_api_key()
+        if not api_key:
+            raise LlmError("not_configured", "请先保存大模型设置")
+    else:
+        encrypted = saved.api_key_encrypted
+        base_url = saved.base_url
+        model = saved.model
+        api_key = ""
     # 只读取完配置就结束这次查询事务、把连接还给连接池：生成可能持续很久，
     # 不能让后台线程在整个生成期间一直占着数据库连接。
     if db is not None and db.in_transaction():
         db.rollback()
-    api_key = decrypt_text(fernet, encrypted)
+    if not using_trial:
+        api_key = decrypt_text(fernet, encrypted)
+    else:
+        from novel_assistant.trial_llm import message_chars, reserve_trial_call
+
+        reserve_trial_call(db, user_id, message_chars(messages))
     if should_stop is not None and should_stop():
         raise TurnCancelled()
     if on_delta is None:
         result = chat_complete(base_url, api_key, model, messages, **kwargs)
         if should_stop is not None and should_stop():
             raise TurnCancelled()
+        if using_trial:
+            from novel_assistant.trial_llm import add_trial_output_chars
+
+            add_trial_output_chars(db, user_id, len(result or ""))
         return result
     parts: list[str] = []
     for piece in chat_complete_stream(base_url, api_key, model, messages, **kwargs):
@@ -399,4 +431,9 @@ def complete_for_user(
         if piece:
             parts.append(piece)
             on_delta(piece)
-    return "".join(parts)
+    result = "".join(parts)
+    if using_trial:
+        from novel_assistant.trial_llm import add_trial_output_chars
+
+        add_trial_output_chars(db, user_id, len(result))
+    return result

@@ -231,6 +231,34 @@ function hasModelKey() {
   return Boolean(state.settings && state.settings.api_key_masked);
 }
 
+function trialAvailable() {
+  return Boolean(state.settings && state.settings.trial_available);
+}
+
+function usingTrial() {
+  return trialAvailable() && !hasModelKey();
+}
+
+function trialQuotaExhausted() {
+  if (!usingTrial()) return false;
+  const settings = state.settings || {};
+  return settings.trial_remaining_calls === 0 || settings.trial_remaining_chars === 0;
+}
+
+function canUseModel() {
+  return hasModelKey() || (usingTrial() && !trialQuotaExhausted());
+}
+
+function trialLimitText() {
+  const settings = state.settings || {};
+  const calls = settings.trial_daily_calls;
+  const chars = settings.trial_daily_chars;
+  if (typeof calls === "number" && typeof chars === "number") {
+    return "每人每天最多 " + calls + " 次、" + chars + " 字";
+  }
+  return "每人每天有次数和字数限制";
+}
+
 async function openSettingsView() {
   if (!(await confirmDiscardChapterEdit())) return;
   if (!(await confirmDiscardFileEdit())) return;
@@ -934,6 +962,24 @@ async function renderMain(main) {
 
 function modelTipHtml() {
   if (hasModelKey()) return "";
+  if (usingTrial() && trialQuotaExhausted()) {
+    return `<div class="model-tip" id="model-tip">
+      <span>今日试用额度已用完，请填写自己的 API Key 后继续使用。</span>
+      <button class="btn small" id="go-settings" type="button">去配置</button>
+    </div>`;
+  }
+  if (usingTrial()) {
+    const settings = state.settings || {};
+    const leftCalls = settings.trial_remaining_calls;
+    const leftChars = settings.trial_remaining_chars;
+    const left = (typeof leftCalls === "number" && typeof leftChars === "number")
+      ? "今天还可试用 " + leftCalls + " 次、" + leftChars + " 字。"
+      : "";
+    return `<div class="model-tip" id="model-tip">
+      <span>可以先试用服务器提供的智谱 GLM-4.7-Flash，不用填写 API Key。${trialLimitText()}。${left}额度用完后请填写自己的 API Key。</span>
+      <button class="btn small" id="go-settings" type="button">去配置</button>
+    </div>`;
+  }
   return `<div class="model-tip" id="model-tip">
     <span>还没有配置大模型，暂时无法发送消息。</span>
     <button class="btn small" id="go-settings" type="button">去配置</button>
@@ -942,16 +988,17 @@ function modelTipHtml() {
 
 function renderWelcome(body) {
   const hasKey = hasModelKey();
+  const trial = usingTrial();
   body.innerHTML = `
     <div class="welcome">
       <h2>欢迎使用小说生成助手</h2>
       <p class="welcome-sub">三步开始你的第一本小说。</p>
       <ol class="welcome-steps">
-        <li class="welcome-step ${hasKey ? "done" : ""}">
-          <span class="welcome-step-no">${hasKey ? "✓" : "1"}</span>
+        <li class="welcome-step ${hasKey || trial ? "done" : ""}">
+          <span class="welcome-step-no">${hasKey || trial ? "✓" : "1"}</span>
           <div class="welcome-step-body">
-            <div class="welcome-step-title">配置大模型 ${hasKey ? '<span class="welcome-step-ok">已配置</span>' : ""}</div>
-            <div class="welcome-step-desc">填写你的 API Key 并选一个模型，之后的写作都由它完成。</div>
+            <div class="welcome-step-title">配置大模型 ${hasKey ? '<span class="welcome-step-ok">已配置</span>' : (trial ? '<span class="welcome-step-ok">可试用</span>' : "")}</div>
+            <div class="welcome-step-desc">${trial ? "可以先试用服务器提供的智谱 GLM-4.7-Flash，不用填写 API Key。" + trialLimitText() + "。也可以填写自己的 API Key。" : "填写你的 API Key 并选一个模型，之后的写作都由它完成。"}</div>
             ${hasKey ? "" : '<div class="welcome-step-action"><button class="btn" id="welcome-settings" type="button">去配置</button></div>'}
           </div>
         </li>
@@ -1715,8 +1762,12 @@ async function sendChat() {
   const input = document.querySelector("#chat-input");
   const message = input.value.trim();
   if (!message || !state.novel) return;
-  if (!hasModelKey()) {
-    setError("还没有配置大模型，请先点击上方「去配置」填写 API Key。");
+  if (!canUseModel()) {
+    if (usingTrial() && trialQuotaExhausted()) {
+      setError("今日试用额度已用完，请在「模型设置」中填写自己的 API Key。");
+    } else {
+      setError("还没有配置大模型，请先点击上方「去配置」填写 API Key。");
+    }
     return;
   }
   const key = currentChatKey();
@@ -5637,6 +5688,8 @@ async function renderSettings(body) {
   body.innerHTML = `
     <div class="panel-page form-page stack">
       <p class="set-note">当前 Key：${escapeHtml(current.api_key_masked || "尚未保存")}。API Key 可以留空：已保存过时沿用原来的 Key，但保存前仍会先做连通测试。</p>
+      ${trialAvailable() && !hasModelKey() ? `<p class="set-note" id="trial-note">当前可以使用服务器提供的试用模型智谱 GLM-4.7-Flash，不用填写 API Key。${escapeHtml(trialLimitText())}。${trialQuotaExhausted() ? "今日试用额度已用完，请填写自己的 API Key。" : ""}填写并保存自己的 Key 后，会改用你自己的 Key。</p>` : ""}
+      ${trialAvailable() && hasModelKey() ? `<p class="set-note" id="trial-note">你已保存自己的 API Key，对话会继续使用自己的 Key，不会改用服务器试用模型。</p>` : ""}
       <label>服务商<select id="provider">${options}</select></label>
       <label id="base-url-wrap">自定义地址<input id="base-url" placeholder="https://example.com/v1" value="${escapeHtml(isCustomProvider(current.provider) ? (current.base_url || "") : "")}" /></label>
       <label>API Key<input id="api-key" type="password" placeholder="留空则沿用已保存的 Key" /></label>
