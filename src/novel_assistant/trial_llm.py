@@ -60,18 +60,24 @@ def _usage(db: Session, user_id: str, day: str) -> TrialUsage | None:
     return db.get(TrialUsage, {"user_id": user_id, "day": day})
 
 
-def user_prefers_trial(db: Session, user_id: str) -> bool:
+def user_model_source(db: Session, user_id: str) -> str:
     saved = db.get(LlmSettings, user_id)
-    return bool(saved is not None and getattr(saved, "prefer_trial", False))
+    if saved is None:
+        return ""
+    return str(getattr(saved, "model_source", "") or "")
+
+
+def user_prefers_trial(db: Session, user_id: str) -> bool:
+    """默认使用服务器试用。只有明确选择自己的 Key 时才不用试用。"""
+    return user_model_source(db, user_id) != "own"
 
 
 def user_uses_trial(db: Session, fernet, user_id: str) -> bool:
-    """试用已启用，并且用户没有自己的 Key，或已主动选择改用试用。"""
     if not trial_enabled():
         return False
-    if not user_has_own_key(db, fernet, user_id):
-        return True
-    return user_prefers_trial(db, user_id)
+    if user_model_source(db, user_id) == "own" and user_has_own_key(db, fernet, user_id):
+        return False
+    return True
 
 
 def trial_status(db: Session, fernet, user_id: str) -> dict:
@@ -89,7 +95,7 @@ def trial_status(db: Session, fernet, user_id: str) -> dict:
             used_chars = int(row.chars or 0)
     return {
         "trial_available": enabled,
-        "using_trial": enabled and (not own or prefers),
+        "using_trial": enabled and not (user_model_source(db, user_id) == "own" and own),
         "prefer_trial": prefers,
         "trial_model": TRIAL_MODEL if enabled else None,
         "trial_daily_calls": calls_limit if enabled else None,

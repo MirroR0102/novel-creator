@@ -5687,15 +5687,18 @@ async function renderSettings(body) {
   const options = state.providers.map((item) => `<option value="${escapeHtml(item.id)}" ${item.id === current.provider ? "selected" : ""}>${escapeHtml(item.name)}</option>`).join("");
   body.innerHTML = `
     <div class="panel-page form-page stack">
-      <p class="set-note">当前 Key：${escapeHtml(current.api_key_masked || "尚未保存")}。API Key 可以留空：已保存过时沿用原来的 Key，但保存前仍会先做连通测试。</p>
       ${trialAvailable() ? `<div class="trial-choice" id="trial-choice">
         <div class="field-label">使用哪个模型</div>
-        <label class="trial-option"><input type="radio" name="model-source" value="trial" ${usingTrial() ? "checked" : ""} /> 服务器试用：智谱 GLM-4.7-Flash</label>
-        <label class="trial-option"><input type="radio" name="model-source" value="own" ${usingTrial() ? "" : "checked"} ${hasModelKey() ? "" : "disabled"} /> 自己的 API Key${hasModelKey() ? "" : "（尚未保存）"}</label>
+        <div class="model-source-switch" role="group" aria-label="使用哪个模型">
+          <button type="button" class="model-source-btn ${usingTrial() ? "active" : ""}" data-source="trial">服务器试用</button>
+          <button type="button" class="model-source-btn ${usingTrial() ? "" : "active"}" data-source="own">自己的 API Key</button>
+        </div>
         <p class="set-note" id="trial-note">${usingTrial()
-          ? `当前使用服务器试用模型，不用填写 API Key。${escapeHtml(trialLimitText())}。${typeof current.trial_remaining_calls === "number" && typeof current.trial_remaining_chars === "number" ? `今天还可试用 ${current.trial_remaining_calls} 次、${current.trial_remaining_chars} 字。` : ""}${trialQuotaExhausted() ? "今日试用额度已用完，请改用自己的 API Key。" : ""}${hasModelKey() ? "已保存的自己的 Key 会保留，之后可以再选回来。" : "在下方保存自己的 Key 后，会改用你自己的 Key。"}`
-          : `当前使用自己保存的 API Key。${hasModelKey() ? "可以选择上方的服务器试用，已保存的 Key 会保留。" : ""}`}</p>
+          ? `默认使用服务器提供的智谱 GLM-4.7-Flash，不用填写 API Key。${escapeHtml(trialLimitText())}。${typeof current.trial_remaining_calls === "number" && typeof current.trial_remaining_chars === "number" ? `今天还可试用 ${current.trial_remaining_calls} 次、${current.trial_remaining_chars} 字。` : ""}${trialQuotaExhausted() ? "今日试用额度已用完，可以改用自己的 API Key。" : ""}`
+          : "当前使用自己保存的 API Key。可以改回服务器试用，已保存的 Key 会保留。"}</p>
       </div>` : ""}
+      <div id="own-key-fields" class="stack" ${trialAvailable() && usingTrial() ? "hidden" : ""}>
+      <p class="set-note">当前 Key：${escapeHtml(current.api_key_masked || "尚未保存")}。API Key 可以留空：已保存过时沿用原来的 Key，但保存前仍会先做连通测试。</p>
       <label>服务商<select id="provider">${options}</select></label>
       <label id="base-url-wrap">自定义地址<input id="base-url" placeholder="https://example.com/v1" value="${escapeHtml(isCustomProvider(current.provider) ? (current.base_url || "") : "")}" /></label>
       <label>API Key<input id="api-key" type="password" placeholder="留空则沿用已保存的 Key" /></label>
@@ -5714,6 +5717,7 @@ async function renderSettings(body) {
       <p class="set-note">决定每次对话能带多少共享资料和历史记录：选自动时按模型名推断，本地模型或网关识别不准时请手动选择。</p>
       <div class="btn-row">
         <button class="btn" id="save-settings" type="button">测试并保存</button>
+      </div>
       </div>
     </div>
   `;
@@ -5755,10 +5759,27 @@ async function renderSettings(body) {
     syncCustom();
   });
   syncCustom(true);
-  body.querySelectorAll('input[name="model-source"]').forEach((input) => {
-    input.addEventListener("change", async () => {
-      if (!input.checked) return;
-      const useTrial = input.value === "trial";
+  const ownFields = body.querySelector("#own-key-fields");
+  const showOwnFields = (show) => {
+    if (ownFields) ownFields.hidden = !show;
+    body.querySelectorAll(".model-source-btn").forEach((button) => {
+      button.classList.toggle("active", (button.dataset.source === "own") === show);
+    });
+  };
+  body.querySelectorAll(".model-source-btn").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const useTrial = button.dataset.source === "trial";
+      if (!useTrial && !hasModelKey()) {
+        showOwnFields(true);
+        setError("");
+        return;
+      }
+      if (useTrial && usingTrial()) {
+        showOwnFields(false);
+        setError("");
+        return;
+      }
+      if (!useTrial && !usingTrial()) return;
       try {
         state.settings = await api("/api/llm/trial-mode", {
           method: "PUT",
@@ -5770,7 +5791,6 @@ async function renderSettings(body) {
         showToast(useTrial ? "已改用服务器试用模型" : "已改用自己的 API Key");
       } catch (err) {
         setError(err.message);
-        await renderSettings(body);
       }
     });
   });

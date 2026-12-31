@@ -120,9 +120,8 @@ def user_total_budget(db, user_id: str) -> int:
             from novel_assistant.trial_llm import TRIAL_MODEL, trial_enabled
 
             if (
-                saved is not None
-                and bool(getattr(saved, "prefer_trial", False))
-                and trial_enabled()
+                trial_enabled()
+                and (saved is None or str(getattr(saved, "model_source", "") or "") != "own")
             ):
                 model = TRIAL_MODEL
                 tier = DEFAULT_TIER

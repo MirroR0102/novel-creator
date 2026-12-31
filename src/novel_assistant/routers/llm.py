@@ -150,6 +150,7 @@ def save_settings(
             api_key_encrypted=encrypted,
             api_key_suffix=suffix,
             context_tier=payload.context_tier or "auto",
+            model_source="own",
         )
         db.add(saved)
     else:
@@ -160,8 +161,9 @@ def save_settings(
         saved.api_key_suffix = suffix
         if payload.context_tier is not None:
             saved.context_tier = payload.context_tier
-        # 保存自己的 Key 表示改回使用自己的模型。
+        # 保存自己的 Key 表示改用自己的模型。
         saved.prefer_trial = False
+        saved.model_source = "own"
         saved.updated_at = utcnow()
     db.commit()
     db.refresh(saved)
@@ -184,6 +186,7 @@ def set_trial_mode(
             )
         if saved is not None:
             saved.prefer_trial = True
+            saved.model_source = "trial"
             saved.updated_at = utcnow()
             db.commit()
             db.refresh(saved)
@@ -193,8 +196,9 @@ def set_trial_mode(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"code": "own_key_required", "message": "请先保存自己的 API Key"},
             )
-        if saved is not None and bool(getattr(saved, "prefer_trial", False)):
+        if saved is not None:
             saved.prefer_trial = False
+            saved.model_source = "own"
             saved.updated_at = utcnow()
             db.commit()
             db.refresh(saved)

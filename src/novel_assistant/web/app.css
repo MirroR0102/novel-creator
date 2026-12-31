@@ -1121,5 +1121,7 @@ body.focus-mode .editor-workspace { grid-template-columns: 1fr; }
 }
 
 .trial-choice { display: flex; flex-direction: column; gap: 8px; }
-.trial-option { display: flex; align-items: center; gap: 8px; font-size: 14px; }
-.trial-option input { width: auto; }
+.model-source-switch { display: flex; gap: 0; padding: 3px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--bg); }
+.model-source-btn { flex: 1; border: 0; background: transparent; color: var(--ink-soft); border-radius: 8px; padding: 8px 12px; cursor: pointer; font-size: 14px; }
+.model-source-btn.active { background: var(--panel); color: var(--ink); box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08); font-weight: 600; }
+#own-key-fields[hidden] { display: none; }

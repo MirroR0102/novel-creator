@@ -46,6 +46,10 @@ def ensure_schema(engine) -> None:
             conn.exec_driver_sql(
                 "ALTER TABLE llm_settings ADD COLUMN prefer_trial BOOLEAN NOT NULL DEFAULT 0"
             )
+        if columns and "model_source" not in columns:
+            conn.exec_driver_sql(
+                "ALTER TABLE llm_settings ADD COLUMN model_source VARCHAR(16) NOT NULL DEFAULT ''"
+            )
         novel_columns = {
             row[1] for row in conn.exec_driver_sql("PRAGMA table_info(novels)").fetchall()
         }
