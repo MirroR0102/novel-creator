@@ -581,6 +581,15 @@ label.btn { display: inline-flex; align-items: center; cursor: pointer; }
 .hist-pane-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; flex-flow: row wrap; }
 .hist-pane-meta { font-size: 12.5px; color: var(--muted); line-height: 1.6; min-width: 0; }
 .history-preview { margin-top: 0; width: 100%; max-width: none; }
+.hist-pane-actions { display: flex; align-items: center; gap: 8px; flex-flow: row wrap; margin-left: auto; }
+.history-view-toggle { display: flex; gap: 4px; padding: 2px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
+.history-view-toggle[hidden] { display: none; }
+.history-view-toggle .btn.active { background: var(--accent-soft); color: var(--accent-deep); border-color: var(--active-border); }
+.history-compare-note { margin: 0; font-size: 12.5px; line-height: 1.6; color: var(--ink-soft); }
+.history-compare-note[hidden] { display: none; }
+.history-diff { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.8; }
+.history-diff .diff-add { background: #e5f6e8; color: #176b34; text-decoration: none; border-radius: 3px; }
+.history-diff .diff-del { background: var(--danger-soft); color: var(--danger); text-decoration: line-through; border-radius: 3px; }
 @media (max-width: 899px) {
   .history-cols { flex-direction: column; }
   .history-list { width: 100%; flex: 0 0 auto; }

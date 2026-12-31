@@ -2557,6 +2557,209 @@ function showToast(message) {
   setTimeout(() => node.remove(), 2400);
 }
 
+function splitHistoryUnits(text, byLine) {
+  const raw = String(text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  if (!raw) return [];
+  const re = byLine ? /\n+|[^\n]+/g : /\n+|[^\n。！？!?；;]+[。！？!?；;]*[”’」』）)\]]*/g;
+  const units = [];
+  let last = 0;
+  let match;
+  while ((match = re.exec(raw)) !== null) {
+    if (match[0] === "") {
+      re.lastIndex += 1;
+      continue;
+    }
+    if (match.index > last) units.push(raw.slice(last, match.index));
+    units.push(match[0]);
+    last = match.index + match[0].length;
+  }
+  if (last < raw.length) units.push(raw.slice(last));
+  return units;
+}
+
+function diffHistoryUnits(before, after, maxDistance) {
+  const n = before.length;
+  const m = after.length;
+  if (!n && !m) return [];
+  if (!n) return after.map((text) => ({ type: "add", text }));
+  if (!m) return before.map((text) => ({ type: "del", text }));
+  const max = n + m;
+  const limit = Math.min(max, maxDistance);
+  const offset = max;
+  let v = new Int32Array(2 * max + 1);
+  const trace = [];
+  let found = -1;
+  for (let d = 0; d <= limit; d += 1) {
+    trace.push(v.slice());
+    for (let k = -d; k <= d; k += 2) {
+      let x;
+      if (k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])) {
+        x = v[offset + k + 1];
+      } else {
+        x = v[offset + k - 1] + 1;
+      }
+      let y = x - k;
+      while (x < n && y < m && before[x] === after[y]) {
+        x += 1;
+        y += 1;
+      }
+      v[offset + k] = x;
+      if (x >= n && y >= m) {
+        found = d;
+        break;
+      }
+    }
+    if (found >= 0) break;
+  }
+  if (found < 0) return null;
+  const ops = [];
+  let x = n;
+  let y = m;
+  for (let d = found; d >= 0; d -= 1) {
+    const prev = trace[d];
+    const k = x - y;
+    let prevK;
+    if (k === -d || (k !== d && prev[offset + k - 1] < prev[offset + k + 1])) {
+      prevK = k + 1;
+    } else {
+      prevK = k - 1;
+    }
+    const prevX = d === 0 ? 0 : prev[offset + prevK];
+    const prevY = prevX - prevK;
+    while (x > prevX && y > prevY) {
+      ops.push({ type: "equal", text: before[x - 1] });
+      x -= 1;
+      y -= 1;
+    }
+    if (d > 0) {
+      if (x === prevX) {
+        ops.push({ type: "add", text: after[y - 1] });
+        y -= 1;
+      } else {
+        ops.push({ type: "del", text: before[x - 1] });
+        x -= 1;
+      }
+    }
+    x = prevX;
+    y = prevY;
+  }
+  ops.reverse();
+  return ops;
+}
+
+function compareHistoryWithCurrent(currentText, historyText) {
+  const current = String(currentText || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const history = String(historyText || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  if (current === history) return { same: true, ops: [], added: 0, removed: 0, level: "sentence" };
+  let level = "sentence";
+  let before = splitHistoryUnits(current, false);
+  let after = splitHistoryUnits(history, false);
+  let ops = null;
+  if (before.length + after.length <= 8000) {
+    ops = diffHistoryUnits(before, after, 1200);
+  }
+  if (!ops) {
+    level = "paragraph";
+    before = splitHistoryUnits(current, true);
+    after = splitHistoryUnits(history, true);
+    ops = diffHistoryUnits(before, after, 1600);
+  }
+  if (!ops) {
+    level = "block";
+    ops = [];
+    if (current) ops.push({ type: "del", text: current });
+    if (history) ops.push({ type: "add", text: history });
+  }
+  const meaningful = (text) => /\S/.test(text);
+  const added = ops.filter((op) => op.type === "add" && meaningful(op.text)).length;
+  const removed = ops.filter((op) => op.type === "del" && meaningful(op.text)).length;
+  return { same: false, ops, added, removed, level };
+}
+
+function renderHistoryDiff(ops) {
+  return ops.map((op) => {
+    const html = escapeHtml(op.text).replace(/\n/g, "<br>");
+    if (op.type === "add") return `<ins class="diff-add">${html}</ins>`;
+    if (op.type === "del") return `<del class="diff-del">${html}</del>`;
+    return `<span class="diff-same">${html}</span>`;
+  }).join("");
+}
+
+function historyCompareNote(result) {
+  if (result.same) return "这一版和当前内容相同，恢复不会改变正文。";
+  const unit = result.level === "sentence" ? "句" : "段";
+  const parts = [];
+  if (result.added) parts.push(`增加 ${result.added} ${unit}`);
+  if (result.removed) parts.push(`删除 ${result.removed} ${unit}`);
+  const change = parts.length ? parts.join("，") : "只有空白或换行不同";
+  const levelNote = result.level === "paragraph"
+    ? "内容较长，这里按段落标出差异。"
+    : result.level === "block"
+      ? "差异较大，这里按整篇标出恢复后会替换的内容。"
+      : "";
+  return `对照当前内容。若恢复这一版，相对当前内容会${change}。绿色是恢复后会写回的内容，红色删除线是恢复后会去掉的内容。${levelNote}`;
+}
+
+function bindHistoryCompare(pane, preview, note, toggle) {
+  let mode = "compare";
+  let loaded = null;
+  const buttons = toggle ? Array.from(toggle.querySelectorAll("[data-history-view]")) : [];
+  const paint = () => {
+    if (!loaded) return;
+    buttons.forEach((button) => {
+      button.classList.toggle("active", button.dataset.historyView === mode);
+    });
+    if (mode === "version" || loaded.currentError) {
+      if (note) {
+        note.hidden = !loaded.currentError;
+        note.textContent = loaded.currentError ? "当前内容读取失败，下面只显示这一版历史全文。" : "";
+      }
+      if (toggle) toggle.hidden = true;
+      preview.classList.remove("history-diff");
+      fillMarkdown(preview, loaded.historyText);
+      return;
+    }
+    if (toggle) toggle.hidden = false;
+    const result = compareHistoryWithCurrent(loaded.currentText, loaded.historyText);
+    if (note) {
+      note.hidden = false;
+      note.textContent = historyCompareNote(result);
+    }
+    if (result.same) {
+      preview.classList.remove("history-diff");
+      fillMarkdown(preview, loaded.historyText);
+      return;
+    }
+    preview.classList.add("history-diff");
+    preview.innerHTML = renderHistoryDiff(result.ops);
+  };
+  buttons.forEach((button) => {
+    button.addEventListener("click", () => {
+      mode = button.dataset.historyView === "version" ? "version" : "compare";
+      paint();
+    });
+  });
+  return {
+    show(historyText, currentText, currentError) {
+      loaded = { historyText: historyText || "", currentText: currentText || "", currentError: currentError || "" };
+      paint();
+    },
+    clear() {
+      loaded = null;
+      if (note) {
+        note.hidden = true;
+        note.textContent = "";
+      }
+      if (toggle) toggle.hidden = true;
+    },
+  };
+}
+
+async function readCurrentFileText(path) {
+  const file = await api(`/api/novels/${state.novel.id}/files/${encodePath(path)}`, { headers: authHeaders() });
+  return file.content || "";
+}
+
 async function renderChapterHistory(body, info, path) {
   const chapter = (info.chapters || []).find((item) => item.path === path);
   if (!chapter) {
@@ -2596,9 +2799,16 @@ async function renderChapterHistory(body, info, path) {
         <div class="history-pane" id="history-pane">
           <div class="hist-pane-head">
             <div class="hist-pane-meta" id="history-meta"></div>
-            <button class="btn secondary" id="restore-version" type="button" disabled>恢复此版本</button>
+            <div class="hist-pane-actions">
+              <div class="history-view-toggle" id="history-view-toggle" hidden>
+                <button class="btn ghost small" type="button" data-history-view="compare">对照当前</button>
+                <button class="btn ghost small" type="button" data-history-view="version">只看这一版</button>
+              </div>
+              <button class="btn secondary" id="restore-version" type="button" disabled>恢复此版本</button>
+            </div>
           </div>
-          <article class="file-article md-body history-preview" id="history-preview"><p class="muted">从左侧选择一个历史版本查看内容。</p></article>
+          <p class="history-compare-note" id="history-compare-note" hidden></p>
+          <article class="file-article md-body history-preview" id="history-preview"><p class="muted">从左侧选择一个历史版本，对照当前内容查看差异。</p></article>
         </div>
       </div>
       <div class="error" data-error>${escapeHtml(loadError)}</div>
@@ -2615,6 +2825,12 @@ async function renderChapterHistory(body, info, path) {
   const meta = body.querySelector("#history-meta");
   const restoreBtn = body.querySelector("#restore-version");
   const errorNode = body.querySelector("[data-error]");
+  const compare = bindHistoryCompare(
+    pane,
+    preview,
+    body.querySelector("#history-compare-note"),
+    body.querySelector("#history-view-toggle")
+  );
   if (!versions.length) {
     list.innerHTML = `<div class="empty chapter-empty">${loadError ? "历史版本读取失败。" : "这一章还没有历史版本。每次手动编辑、智能体写入或恢复前，旧内容都会自动保存在这里。"}</div>`;
     pane.hidden = true;
@@ -2627,15 +2843,24 @@ async function renderChapterHistory(body, info, path) {
     restoreBtn.disabled = true;
     errorNode.textContent = "";
     meta.textContent = "正在读取…";
+    compare.clear();
+    preview.classList.remove("history-diff");
     preview.innerHTML = '<p class="muted">正在读取…</p>';
     try {
       const detail = await api(
         `/api/novels/${state.novel.id}/chapters/history/${encodeURIComponent(version.id)}?path=${encodeURIComponent(path)}`,
         { headers: authHeaders() }
       );
+      let currentText = "";
+      let currentError = "";
+      try {
+        currentText = await readCurrentFileText(path);
+      } catch (err) {
+        currentError = err.message || "当前内容读取失败";
+      }
       if (selected !== version || !preview.isConnected) return;
       meta.textContent = `${version.created_at} · ${version.source_label} · ${formatNumber(version.words)} 字`;
-      fillMarkdown(preview, detail.content || "");
+      compare.show(detail.content || "", currentText, currentError);
       restoreBtn.disabled = false;
     } catch (err) {
       if (selected !== version || !preview.isConnected) return;
@@ -4118,9 +4343,16 @@ function openFileHistoryDialog(path) {
           <div class="history-pane" id="file-history-pane">
             <div class="hist-pane-head">
               <div class="hist-pane-meta" id="file-history-meta"></div>
-              <button class="btn secondary" id="file-history-restore" type="button" disabled>恢复此版本</button>
+              <div class="hist-pane-actions">
+                <div class="history-view-toggle" id="file-history-view-toggle" hidden>
+                  <button class="btn ghost small" type="button" data-history-view="compare">对照当前</button>
+                  <button class="btn ghost small" type="button" data-history-view="version">只看这一版</button>
+                </div>
+                <button class="btn secondary" id="file-history-restore" type="button" disabled>恢复此版本</button>
+              </div>
             </div>
-            <article class="file-article md-body history-preview" id="file-history-preview"><p class="muted">从左侧选择一个版本查看内容。</p></article>
+            <p class="history-compare-note" id="file-history-compare-note" hidden></p>
+            <article class="file-article md-body history-preview" id="file-history-preview"><p class="muted">从左侧选择一个版本，对照当前内容查看差异。</p></article>
           </div>
         </div>
         <div class="error" data-error></div>
@@ -4151,6 +4383,12 @@ function openFileHistoryDialog(path) {
   const meta = mask.querySelector("#file-history-meta");
   const restoreBtn = mask.querySelector("#file-history-restore");
   const errorNode = mask.querySelector("[data-error]");
+  const compare = bindHistoryCompare(
+    pane,
+    preview,
+    mask.querySelector("#file-history-compare-note"),
+    mask.querySelector("#file-history-view-toggle")
+  );
   let selected = null;
   let versions = [];
   const novelId = state.novel ? state.novel.id : "";
@@ -4161,15 +4399,24 @@ function openFileHistoryDialog(path) {
     restoreBtn.disabled = true;
     errorNode.textContent = "";
     meta.textContent = "正在读取…";
+    compare.clear();
+    preview.classList.remove("history-diff");
     preview.innerHTML = '<p class="muted">正在读取…</p>';
     try {
       const detail = await api(
         `/api/novels/${novelId}/files/history/${encodeURIComponent(version.id)}?path=${encodeURIComponent(path)}`,
         { headers: authHeaders() }
       );
+      let currentText = "";
+      let currentError = "";
+      try {
+        currentText = await readCurrentFileText(path);
+      } catch (err) {
+        currentError = err.message || "当前内容读取失败";
+      }
       if (selected !== version || !preview.isConnected) return;
       meta.textContent = `${version.created_at} · ${version.source_label} · ${formatNumber(version.words)} 字`;
-      fillMarkdown(preview, detail.content || "");
+      compare.show(detail.content || "", currentText, currentError);
       restoreBtn.disabled = false;
     } catch (err) {
       if (selected !== version || !preview.isConnected) return;
