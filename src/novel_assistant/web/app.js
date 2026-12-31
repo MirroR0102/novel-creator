@@ -249,6 +249,17 @@ function canUseModel() {
   return hasModelKey() || (usingTrial() && !trialQuotaExhausted());
 }
 
+function trialSidebarText() {
+  const settings = state.settings || {};
+  if (trialQuotaExhausted()) return "今日试用额度已用完";
+  const calls = settings.trial_daily_calls;
+  const chars = settings.trial_daily_chars;
+  if (typeof calls === "number" && typeof chars === "number") {
+    return "可试用 " + calls + " 次、" + chars + " 字";
+  }
+  return "可试用服务器模型";
+}
+
 function trialLimitText() {
   const settings = state.settings || {};
   const calls = settings.trial_daily_calls;
@@ -550,6 +561,7 @@ function renderSidebar(sidebar) {
     </div>
     <div class="agent-tree" id="agent-tree"></div>
     <div class="sidebar-foot">
+      ${usingTrial() ? `<div class="trial-quota" id="trial-quota">${trialSidebarText()}</div>` : ""}
       <div class="gear-menu" id="gear-menu" hidden>
         <button class="gear-item" id="open-theme" type="button">外观主题</button>
         <button class="gear-item" id="open-settings" type="button">模型设置</button>
