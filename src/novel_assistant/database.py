@@ -50,6 +50,26 @@ def ensure_schema(engine) -> None:
             conn.exec_driver_sql(
                 "ALTER TABLE llm_settings ADD COLUMN model_source VARCHAR(16) NOT NULL DEFAULT ''"
             )
+        user_columns = {
+            row[1] for row in conn.exec_driver_sql("PRAGMA table_info(users)").fetchall()
+        }
+        if user_columns and "is_admin" not in user_columns:
+            conn.exec_driver_sql("ALTER TABLE users ADD COLUMN is_admin BOOLEAN NOT NULL DEFAULT 0")
+        published_columns = {
+            row[1] for row in conn.exec_driver_sql("PRAGMA table_info(published_agents)").fetchall()
+        }
+        if published_columns and "status" not in published_columns:
+            conn.exec_driver_sql(
+                "ALTER TABLE published_agents ADD COLUMN status VARCHAR(16) NOT NULL DEFAULT 'approved'"
+            )
+        if published_columns and "auto_review_reason" not in published_columns:
+            conn.exec_driver_sql(
+                "ALTER TABLE published_agents ADD COLUMN auto_review_reason VARCHAR(500) NOT NULL DEFAULT ''"
+            )
+        if published_columns and "review_reason" not in published_columns:
+            conn.exec_driver_sql(
+                "ALTER TABLE published_agents ADD COLUMN review_reason VARCHAR(500) NOT NULL DEFAULT ''"
+            )
         novel_columns = {
             row[1] for row in conn.exec_driver_sql("PRAGMA table_info(novels)").fetchall()
         }

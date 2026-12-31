@@ -23,6 +23,7 @@ class User(Base):
     username: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     password_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    is_admin: Mapped[bool] = mapped_column(nullable=False, default=False, server_default="0")
 
     novels: Mapped[list["Novel"]] = relationship(back_populates="owner")
     llm_settings: Mapped["LlmSettings | None"] = relationship(back_populates="owner")
@@ -85,6 +86,10 @@ class PublishedAgent(Base):
     name: Mapped[str] = mapped_column(String(50), nullable=False)
     role: Mapped[str] = mapped_column(String(200), nullable=False)
     prompt: Mapped[str] = mapped_column(String(8000), nullable=False)
+    # pending 待人工审核，approved 已进入市场，rejected 已驳回。
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="approved", server_default="approved")
+    auto_review_reason: Mapped[str] = mapped_column(String(500), nullable=False, default="", server_default="")
+    review_reason: Mapped[str] = mapped_column(String(500), nullable=False, default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 

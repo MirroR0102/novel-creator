@@ -565,6 +565,8 @@ function renderSidebar(sidebar) {
       <div class="gear-menu" id="gear-menu" hidden>
         <button class="gear-item" id="open-theme" type="button">外观主题</button>
         <button class="gear-item" id="open-settings" type="button">模型设置</button>
+        <button class="gear-item" id="open-market" type="button">市场</button>
+        ${state.user && state.user.is_admin ? '<button class="gear-item" id="open-review" type="button">审核</button>' : ""}
         <button class="gear-item" id="open-password" type="button">修改密码</button>
         <div class="gear-sep"></div>
         <button class="gear-item danger" id="logout" type="button">退出</button>
@@ -719,6 +721,17 @@ function renderSidebar(sidebar) {
   });
   sidebar.querySelector("#create-novel").addEventListener("click", createNovel);
   sidebar.querySelector("#open-settings").addEventListener("click", openSettingsView);
+  sidebar.querySelector("#open-market").addEventListener("click", async () => {
+    closeGearMenu();
+    state.view = "market";
+    await renderShell();
+  });
+  const reviewBtn = sidebar.querySelector("#open-review");
+  if (reviewBtn) reviewBtn.addEventListener("click", async () => {
+    closeGearMenu();
+    state.view = "review";
+    await renderShell();
+  });
   sidebar.querySelector("#open-theme").addEventListener("click", () => {
     closeGearMenu();
     openThemeDialog();
@@ -953,7 +966,7 @@ async function renderMain(main) {
   }
   const goSettings = main.querySelector("#go-settings");
   if (goSettings) goSettings.addEventListener("click", openSettingsView);
-  if (state.view === "settings") {
+  if (state.view === "settings" || state.view === "market" || state.view === "review") {
     const actions = main.querySelector("#head-actions");
     actions.innerHTML = `<button class="btn secondary small" id="settings-back" type="button">← 返回</button>`;
     actions.querySelector("#settings-back").addEventListener("click", async () => {
@@ -962,6 +975,8 @@ async function renderMain(main) {
     });
   }
   if (state.view === "settings") await renderSettings(main.querySelector("#chat-body"));
+  else if (state.view === "market") await renderMarket(main.querySelector("#chat-body"));
+  else if (state.view === "review") await renderReview(main.querySelector("#chat-body"));
   else if (!state.novel) renderWelcome(main.querySelector("#chat-body"));
   else if (state.view === "files") await renderFiles(main);
   else if (state.view === "chapters") await renderChapters(main);
@@ -1141,6 +1156,8 @@ function agentIntroHtml() {
 
 function titleParts() {
   if (state.view === "settings") return { crumb: "", title: "模型设置" };
+  if (state.view === "market") return { crumb: "", title: "市场" };
+  if (state.view === "review") return { crumb: "", title: "审核" };
   if (!state.novel) return { crumb: "", title: "开始使用" };
   const novelTitle = state.novel.title;
   if (state.view === "workbench") return { crumb: novelTitle, title: "工作台" };
@@ -5624,8 +5641,10 @@ function studioReviewHtml(data) {
 
 async function renderCustom(body) {
   let templates = [];
+  let mine = [];
   try {
     templates = await api("/api/agent-templates", { headers: authHeaders() });
+    mine = await api("/api/agent-templates/mine", { headers: authHeaders() });
   } catch (err) {
     setError(err.message);
   }
@@ -5633,8 +5652,8 @@ async function renderCustom(body) {
   const registry = state.registries[state.novel.id] || { agents: [] };
   const customAgents = (registry.agents || []).filter((item) => !item.builtin);
   const publishedByAgent = new Map();
-  templates.forEach((item) => {
-    if (item.source === "user" && item.mine && item.source_novel_id === state.novel.id) {
+  mine.forEach((item) => {
+    if (item.source_novel_id === state.novel.id) {
       publishedByAgent.set(item.source_agent_id, item);
     }
   });
@@ -5651,7 +5670,7 @@ async function renderCustom(body) {
             <div class="muted">${escapeHtml(agent.role || "")}</div>
           </div>
           ${published
-            ? `<button class="btn secondary small" type="button" data-unpublish="${escapeHtml(published.id)}">撤回发布</button>`
+            ? `<span class="muted">${escapeHtml(publishStatusText(published.status))}${published.status === "rejected" && published.review_reason ? "：" + escapeHtml(published.review_reason) : ""}</span><button class="btn secondary small" type="button" data-unpublish="${escapeHtml(published.id)}">撤回发布</button>`
             : `<button class="btn secondary small" type="button" data-publish="${escapeHtml(agent.id)}">发布</button>`}
         </div>`;
       }).join("")
@@ -5664,7 +5683,7 @@ async function renderCustom(body) {
           ${options}
         </select>
       </label>
-      <p class="set-note">模板会带出名称、职能和提示词，填入后仍可修改。系统模板和用户发布的模板在同一个列表里。</p>
+      <p class="set-note">模板会带出名称、职能和提示词，填入后仍可修改。别人发布并审核通过的内容在「市场」里。</p>
       <div class="form-two">
         <label>名称<input id="custom-name" placeholder="例如：时间线" /></label>
         <label>职能<input id="custom-role" placeholder="例如：专门管理各章的时间线" /></label>
@@ -5681,7 +5700,7 @@ async function renderCustom(body) {
       </div>
       <div class="publish-block">
         <div class="field-label">发布自己建好的子智能体</div>
-        <p class="set-note">发布后，别人可以把它复制到自己的小说里。之后你再修改或撤回，不影响已经复制出去的那一份。基础子智能体、正文和共享资料不会发布。</p>
+        <p class="set-note">发布后先自动审查。通过的会进入市场，别人可以复制到自己的小说里；没通过的会交给管理员审核。之后你再修改或撤回，不影响已经复制出去的那一份。基础子智能体、正文和共享资料不会发布。</p>
         ${publishRows}
       </div>
     </div>
@@ -5742,12 +5761,12 @@ async function renderCustom(body) {
     button.addEventListener("click", async () => {
       button.disabled = true;
       try {
-        await api(`/api/agent-templates/novels/${state.novel.id}/agents/${button.dataset.publish}`, {
+        const result = await api(`/api/agent-templates/novels/${state.novel.id}/agents/${button.dataset.publish}`, {
           method: "POST",
           headers: authHeaders(),
         });
         setError("");
-        showToast("已发布");
+        showToast(result.status === "pending" ? "已提交，等待审核" : "已发布到市场");
         await renderCustom(body);
       } catch (err) {
         button.disabled = false;
@@ -5774,6 +5793,142 @@ async function renderCustom(body) {
   });
 }
 
+
+
+function publishStatusText(status) {
+  if (status === "pending") return "待审核";
+  if (status === "rejected") return "已驳回";
+  return "已进入市场";
+}
+
+async function renderMarket(body) {
+  let items = [];
+  try {
+    items = await api("/api/agent-templates/market", { headers: authHeaders() });
+  } catch (err) {
+    setError(err.message);
+  }
+  if (!body.isConnected) return;
+  const novels = state.novels || [];
+  const novelOptions = novels.map((novel) => `<option value="${escapeHtml(novel.id)}" ${state.novel && state.novel.id === novel.id ? "selected" : ""}>${escapeHtml(novel.title)}</option>`).join("");
+  body.innerHTML = `
+    <div class="panel-page form-page stack">
+      <p class="set-note">这里是系统模板，以及审核通过的用户发布。复制后会成为你自己小说里的子智能体，之后可以自己改。</p>
+      <label>复制到哪本小说
+        <select id="market-novel">${novelOptions || '<option value="">还没有小说</option>'}</select>
+      </label>
+      <div class="market-list">
+        ${items.map((item) => `
+          <article class="publish-row market-card">
+            <div>
+              <div class="publish-name">${escapeHtml(item.name)} <span class="muted">${escapeHtml(item.source_label || "")}</span></div>
+              <div class="muted">${escapeHtml(item.role || "")}</div>
+              <pre class="market-prompt">${escapeHtml(item.prompt || "")}</pre>
+            </div>
+            <button class="btn secondary small" type="button" data-copy="${escapeHtml(item.id)}">复制到小说</button>
+          </article>
+        `).join("")}
+      </div>
+    </div>
+  `;
+  body.querySelectorAll("[data-copy]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const novelId = body.querySelector("#market-novel").value;
+      if (!novelId) {
+        setError("请先新建一本小说，再复制");
+        return;
+      }
+      button.disabled = true;
+      try {
+        const created = await api(`/api/agent-templates/market/${button.dataset.copy}/copy`, {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ novel_id: novelId }),
+        });
+        setError("");
+        showToast("已复制到小说");
+        await selectNovel(novelId, created.id);
+      } catch (err) {
+        button.disabled = false;
+        setError(err.message);
+      }
+    });
+  });
+}
+
+async function renderReview(body) {
+  if (!state.user || !state.user.is_admin) {
+    body.innerHTML = `<div class="panel-page"><p class="set-note">只有管理员可以审核。</p></div>`;
+    return;
+  }
+  let items = [];
+  try {
+    items = await api("/api/agent-templates/admin/reviews", { headers: authHeaders() });
+  } catch (err) {
+    setError(err.message);
+  }
+  if (!body.isConnected) return;
+  const groups = [
+    ["pending", "待审核"],
+    ["approved", "已通过"],
+    ["rejected", "已驳回"],
+  ];
+  body.innerHTML = `
+    <div class="panel-page form-page stack">
+      ${groups.map(([status, title]) => {
+        const rows = items.filter((item) => (item.status || "approved") === status);
+        const cards = rows.length ? rows.map((item) => `
+          <article class="review-card">
+            <div class="publish-name">${escapeHtml(item.name)} <span class="muted">${escapeHtml(item.publisher || "")}</span></div>
+            <div class="muted">${escapeHtml(item.role || "")}</div>
+            ${item.auto_review_reason ? `<p class="set-note">自动审查：${escapeHtml(item.auto_review_reason)}</p>` : ""}
+            ${item.review_reason ? `<p class="set-note">驳回原因：${escapeHtml(item.review_reason)}</p>` : ""}
+            <pre class="market-prompt">${escapeHtml(item.prompt || "")}</pre>
+            ${status === "pending" ? `<div class="btn-row">
+              <button class="btn small" type="button" data-approve="${escapeHtml(item.id)}">批准</button>
+              <button class="btn secondary small" type="button" data-reject="${escapeHtml(item.id)}">驳回</button>
+            </div>` : ""}
+          </article>
+        `).join("") : `<p class="muted">没有${title}的内容。</p>`;
+        return `<section class="stack"><div class="field-label">${title}</div>${cards}</section>`;
+      }).join("")}
+    </div>
+  `;
+  body.querySelectorAll("[data-approve]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        await api(`/api/agent-templates/admin/reviews/${button.dataset.approve}/approve`, {
+          method: "POST",
+          headers: authHeaders(),
+        });
+        showToast("已批准，进入市场");
+        await renderReview(body);
+      } catch (err) {
+        button.disabled = false;
+        setError(err.message);
+      }
+    });
+  });
+  body.querySelectorAll("[data-reject]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const reason = window.prompt("驳回原因（可以不填）", "") || "";
+      button.disabled = true;
+      try {
+        await api(`/api/agent-templates/admin/reviews/${button.dataset.reject}/reject`, {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ reason }),
+        });
+        showToast("已驳回");
+        await renderReview(body);
+      } catch (err) {
+        button.disabled = false;
+        setError(err.message);
+      }
+    });
+  });
+}
 
 async function renderSettings(body) {
   state.providers = await api("/api/llm/providers", { headers: authHeaders() });

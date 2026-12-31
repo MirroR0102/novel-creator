@@ -60,6 +60,7 @@ class ChangePasswordRequest(BaseModel):
 class UserPublic(BaseModel):
     id: str
     username: str
+    is_admin: bool = False
 
 
 class TokenResponse(BaseModel):
