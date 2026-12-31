@@ -55,28 +55,82 @@ def collect_novel_text(folder: Path, title: str, part: str | None = None) -> str
     return "\n".join(chunks).strip() + "\n"
 
 
-def build_txt(folder: Path, title: str, part: str | None = None) -> bytes:
-    return collect_novel_text(folder, title, part).encode("utf-8")
+def _check_stop(should_stop) -> None:
+    if should_stop and should_stop():
+        from novel_assistant.export_jobs import TurnCancelledExport
+
+        raise TurnCancelledExport()
 
 
-def build_md(folder: Path, title: str, part: str | None = None) -> bytes:
+def _emit_progress(on_progress, done: int, total: int, message: str) -> None:
+    if on_progress:
+        on_progress(done, total, message)
+
+
+def build_txt(
+    folder: Path,
+    title: str,
+    part: str | None = None,
+    *,
+    on_progress=None,
+    should_stop=None,
+) -> bytes:
+    text = collect_novel_text(folder, title, part)
+    lines = text.splitlines()
+    total = max(len(lines), 1)
+    out: list[str] = []
+    for index, line in enumerate(lines, start=1):
+        _check_stop(should_stop)
+        out.append(line)
+        if index == total or index % 20 == 0:
+            _emit_progress(on_progress, index, total, f"正在生成 TXT，已处理 {index}/{total} 行")
+    _emit_progress(on_progress, total, total, f"正在生成 TXT，已处理 {total}/{total} 行")
+    joined = chr(10).join(out)
+    if text.endswith(chr(10)):
+        joined += chr(10)
+    return joined.encode("utf-8")
+
+
+def build_md(
+    folder: Path,
+    title: str,
+    part: str | None = None,
+    *,
+    on_progress=None,
+    should_stop=None,
+) -> bytes:
     """导出为 Markdown：内容与 txt 相同，仅下载扩展名为 .md。"""
-    return build_txt(folder, title, part)
+    return build_txt(
+        folder, title, part, on_progress=on_progress, should_stop=should_stop
+    )
 
 
-def build_docx(folder: Path, title: str, part: str | None = None) -> bytes:
+def build_docx(
+    folder: Path,
+    title: str,
+    part: str | None = None,
+    *,
+    on_progress=None,
+    should_stop=None,
+) -> bytes:
     document = Document()
     document.add_heading(title, level=0)
     text = collect_novel_text(folder, title, part)
-    for line in text.splitlines():
+    lines = text.splitlines()
+    total = max(len(lines), 1)
+    for index, line in enumerate(lines, start=1):
+        _check_stop(should_stop)
         if line.startswith("## "):
             document.add_heading(line[3:], level=1)
         elif line.startswith("《") and line.endswith("》") and line == f"《{title}》":
-            continue
+            pass
         else:
             document.add_paragraph(line)
+        if index == total or index % 10 == 0:
+            _emit_progress(on_progress, index, total, f"正在生成 Word，已处理 {index}/{total} 行")
     buffer = BytesIO()
     document.save(buffer)
+    _emit_progress(on_progress, total, total, f"正在生成 Word，已处理 {total}/{total} 行")
     return buffer.getvalue()
 
 
@@ -108,7 +162,14 @@ def pdf_font_path() -> Path:
     return path
 
 
-def build_pdf(folder: Path, title: str, part: str | None = None) -> bytes:
+def build_pdf(
+    folder: Path,
+    title: str,
+    part: str | None = None,
+    *,
+    on_progress=None,
+    should_stop=None,
+) -> bytes:
     """导出为 PDF：标题用大字号，## 段落转小标题，正文按字符换行并自动分页。"""
     from fpdf import FPDF  # 只有导出 PDF 时才需要 fpdf2
 
@@ -119,11 +180,27 @@ def build_pdf(folder: Path, title: str, part: str | None = None) -> bytes:
     pdf.set_auto_page_break(auto=True, margin=18)
     pdf.add_font(PDF_FONT_FAMILY, fname=str(font_path))
     pdf.add_page()
-    render_pdf_text(pdf, text, title, bool(part and part != "all"))
+    render_pdf_text(
+        pdf,
+        text,
+        title,
+        bool(part and part != "all"),
+        on_progress=on_progress,
+        should_stop=should_stop,
+    )
     return bytes(pdf.output())
 
 
-def render_pdf_text(pdf, text: str, title: str, single_part: bool, family: str = PDF_FONT_FAMILY) -> None:
+def render_pdf_text(
+    pdf,
+    text: str,
+    title: str,
+    single_part: bool,
+    family: str = PDF_FONT_FAMILY,
+    *,
+    on_progress=None,
+    should_stop=None,
+) -> None:
     """把导出文本排进已建好页面的 pdf。
 
     每个 multi_cell 都必须显式带上 new_x=XPos.LMARGIN：fpdf2 默认写完停在右边界，
@@ -132,7 +209,10 @@ def render_pdf_text(pdf, text: str, title: str, single_part: bool, family: str =
     """
     from fpdf.enums import XPos, YPos
 
-    for index, line in enumerate(text.splitlines()):
+    lines = text.splitlines()
+    total = max(len(lines), 1)
+    for index, line in enumerate(lines):
+        _check_stop(should_stop)
         stripped = line.rstrip()
         if stripped == f"《{title}》":
             pdf.set_font(family, size=20)
@@ -155,6 +235,9 @@ def render_pdf_text(pdf, text: str, title: str, single_part: bool, family: str =
         else:
             pdf.set_font(family, size=11)
             pdf.multi_cell(0, 7, stripped, wrapmode="CHAR", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        done = index + 1
+        if done == total or done % 5 == 0:
+            _emit_progress(on_progress, done, total, f"正在生成 PDF，已处理 {done}/{total} 行")
 
 
 def decode_upload(raw: bytes) -> str:

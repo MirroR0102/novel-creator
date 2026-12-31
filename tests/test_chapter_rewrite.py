@@ -113,6 +113,16 @@ def api_setup(client, monkeypatch):
     return base, token, novel, request
 
 
+def _wait_rewrite(client, headers, base, turn_id, timeout=8):
+    deadline = __import__("time").time() + timeout
+    while __import__("time").time() < deadline:
+        state = client.get(base + "/chapters/rewrite/status", headers=headers).json()
+        if state.get("turn_id") == turn_id and state.get("status") in {"done", "error", "cancelled", "interrupted"}:
+            return state
+        __import__("time").sleep(0.05)
+    raise AssertionError("改稿状态等待超时")
+
+
 def test_api_background_sse_busy_cancel_failure_retry_and_no_file_writes(client, monkeypatch):
     base, token, novel, request = api_setup(client, monkeypatch)
     headers = auth_header(token)
@@ -121,40 +131,43 @@ def test_api_background_sse_busy_cancel_failure_retry_and_no_file_writes(client,
     def complete(*args, **kwargs):
         entered.set()
         assert release.wait(5)
-        if kwargs["should_stop"]():
+        if kwargs.get("should_stop") and kwargs["should_stop"]():
             raise TurnCancelled()
         return '{"replacement":"新段落"}'
 
     monkeypatch.setattr(orchestrator, "complete_for_user", complete)
     response = client.post(base + "/chapters/rewrite", headers=headers, json=request)
     assert response.status_code == 202
+    turn_id = response.json()["turn_id"]
     assert entered.wait(5)
     try:
         assert client.post(base + "/chapters/rewrite", headers=headers, json=request).status_code == 409
-        response = client.post(base + "/chat/review/stop", headers=headers,
-                               json={"turn_id": response.json()["turn_id"]})
-        assert response.status_code == 200
+        stop = client.post(base + "/chapters/rewrite/stop", headers=headers, json={"turn_id": turn_id})
+        assert stop.status_code == 200
         timer = threading.Timer(0.2, release.set)
         timer.start()
-        stream = client.get(base + "/chat/review/stream", headers=headers)
-        assert stream.status_code == 200
-        assert '"type": "snapshot"' in stream.text
-        assert '"type": "cancelled"' in stream.text
+        cancelled = _wait_rewrite(client, headers, base, turn_id)
+        assert cancelled["status"] == "cancelled"
         timer.join()
     finally:
         release.set()
-    history = wait_for_chat(client, token, novel, "review")
-    assert history["status"] == "cancelled"
+    review = client.get(base + "/chat/review", headers=headers).json()
+    assert review["status"] != "running"
+    assert not any(m.get("content") == "编辑器选区改稿" for m in review.get("messages") or [])
+
     monkeypatch.setattr(orchestrator, "complete_for_user", lambda *a, **k: "bad")
-    assert client.post(base + "/chapters/rewrite", headers=headers, json=request).status_code == 202
-    assert wait_for_chat(client, token, novel, "review")["status"] == "error"
+    bad = client.post(base + "/chapters/rewrite", headers=headers, json=request)
+    assert bad.status_code == 202
+    failed = _wait_rewrite(client, headers, base, bad.json()["turn_id"])
+    assert failed["status"] == "error"
+
     monkeypatch.setattr(orchestrator, "complete_for_user", lambda *a, **k: '{"replacement":"新段落"}')
-    assert client.post(base + "/chapters/rewrite", headers=headers, json=request).status_code == 202
-    history = wait_for_chat(client, token, novel, "review")
-    assert history["status"] == "done"
-    assert json.loads(history["messages"][-1]["content"])["replacement"] == "新段落"
+    ok = client.post(base + "/chapters/rewrite", headers=headers, json=request)
+    assert ok.status_code == 202
+    done = _wait_rewrite(client, headers, base, ok.json()["turn_id"])
+    assert done["status"] == "done"
+    assert done["result"]["replacement"] == "新段落"
     assert client.get(base + "/files/章节/第1章.md", headers=headers).json()["content"] == request["original"]
-    assert client.get(base + "/chat/review/stream", headers=headers).status_code == 200
     assert client.put(base + "/chapters/content", headers=headers, json={"path": request["path"],
         "content": "前文新段落后文", "base_mtime": request["base_mtime"], "base_content": request["original"]}).status_code == 200
     assert client.post(base + "/chapters/rewrite", headers=headers, json=request).status_code == 409
@@ -208,7 +221,7 @@ async function scenario(mode) {
   if (mode === "selection") editor.selectionStart = 0;
   if (mode === "navigation") editor.isConnected = false;
   if (mode === "discardPending") await body.querySelector("#rewrite-discard").fire("click");
-  resolveHistory({ turn_id: "turn", status: "done", messages: [{ role: "assistant", kind: "final", turn_id: "turn", content: '{"replacement":"新段落"}' }] });
+  resolveHistory({ turn_id: "turn", status: "done", result: { replacement: "新段落" } });
   await pending;
   if (["input", "aba", "selection", "navigation", "discardPending"].includes(mode)) {
     assert.equal(body.querySelector("#rewrite-accept").disabled, true); return;

@@ -136,4 +136,4 @@ def test_frontend_workbench_dynamic_pipeline_and_polling():
         assert needle in css
     assert "flex-direction: row" not in css
     worker = (WEB / "sw.js").read_text(encoding="utf-8")
-    assert "novel-assistant-v42" in worker
+    assert "novel-assistant-v44" in worker

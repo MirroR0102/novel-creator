@@ -890,3 +890,107 @@ body.focus-mode .rewrite-panel { display: none; }
 .rt-interjection { border-style: dashed; border-color: var(--active-border); background: var(--accent-soft); }
 .rt-summary-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .rt-adopted { font-size: 12px; }
+
+/* 写作工具栏与稿纸版心 */
+.writing-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 8px 0 4px;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: inherit;
+}
+.writing-toolbar .toolbar-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--line);
+  margin: 0 4px;
+}
+.editor-findbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--panel, #fff) 92%, var(--line));
+}
+.editor-findbar[hidden] { display: none; }
+.editor-findbar input {
+  min-width: 120px;
+  flex: 1 1 140px;
+}
+.chapter-editor {
+  max-width: 820px;
+  margin: 0 auto;
+  width: 100%;
+}
+.chapter-editor > textarea {
+  min-height: 68vh;
+  padding: 18px 20px;
+  border-radius: 10px;
+}
+.chapter-title-input {
+  font-family: var(--serif);
+  font-size: calc(var(--ed-size) + 6px);
+  font-weight: 600;
+  line-height: 1.4;
+  width: 100%;
+  border: none;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  padding: 10px 4px 12px;
+  background: transparent;
+}
+.export-progress-track {
+  margin-top: 10px;
+  height: 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--line) 70%, transparent);
+  overflow: hidden;
+}
+.export-progress-bar {
+  height: 100%;
+  width: 0;
+  border-radius: inherit;
+  background: var(--accent, #3b82f6);
+  transition: width 0.2s ease;
+}
+@media (max-width: 700px) {
+  .writing-toolbar { gap: 4px; }
+  .chapter-editor > textarea { min-height: 55vh; padding: 14px; }
+  .editor-findbar { padding: 8px; }
+}
+
+/* 稿纸式可视化正文 */
+.chapter-visual {
+  min-height: 68vh;
+  max-width: 820px;
+  margin: 0 auto;
+  width: 100%;
+  padding: 28px 36px 48px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: #fffdf8;
+  color: inherit;
+  font-family: var(--serif);
+  font-size: var(--ed-size, 17px);
+  line-height: var(--ed-line, 1.9);
+  outline: none;
+  box-shadow: 0 8px 24px rgba(40, 30, 10, 0.06);
+}
+.chapter-visual:focus { border-color: color-mix(in srgb, var(--accent, #8a6a3b) 55%, var(--line)); }
+.chapter-visual p { margin: 0 0 0.85em; text-indent: 2em; }
+.chapter-visual h1, .chapter-visual h2, .chapter-visual h3 { text-indent: 0; margin: 0.8em 0 0.5em; line-height: 1.4; }
+.chapter-visual blockquote { margin: 0.6em 0; padding: 0.2em 0 0.2em 1em; border-left: 3px solid var(--line); text-indent: 0; color: inherit; }
+.chapter-visual hr { border: none; border-top: 1px solid var(--line); margin: 1.2em 0; }
+.chapter-editor > textarea.chapter-source[hidden], .chapter-visual[hidden] { display: none; }
+.chapter-editor.paper-night .chapter-visual { background: #1b232e; border-color: #2f3b49; color: #dbe3ec; }
+.chapter-editor.paper-paper .chapter-visual { background: #fbf7ec; border-color: #e3d7bd; color: #2c2418; }
+@media (max-width: 700px) {
+  .chapter-visual { min-height: 55vh; padding: 18px 16px 32px; }
+}

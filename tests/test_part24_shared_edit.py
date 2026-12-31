@@ -139,4 +139,4 @@ def test_frontend_shared_file_editor():
         assert text in script, text
     assert "共享资料只读展示" not in script
     assert "flex-direction: row" not in css
-    assert "novel-assistant-v42" in worker
+    assert "novel-assistant-v44" in worker

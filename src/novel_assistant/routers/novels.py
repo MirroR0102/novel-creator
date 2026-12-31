@@ -37,6 +37,7 @@ from novel_assistant.conversations import (
     mark_turn_stopping,
 )
 from novel_assistant.deps import get_current_user, get_db
+from novel_assistant import export_jobs
 from novel_assistant.export_files import (
     DocxParseError,
     PdfFontMissingError,
@@ -93,24 +94,7 @@ from novel_assistant.schemas import (
     RoundtableInterjectRequest,
     RoundtableStartRequest,
 )
-from novel_assistant.workspace import (
-    FileConflictError,
-    WorkspaceError,
-    add_custom_agent,
-    bootstrap_novel,
-    chapter_relative,
-    delete_novel_workspace,
-    file_mtime,
-    list_file_history,
-    load_registry,
-    read_file_history,
-    read_for_agent,
-    read_text,
-    resolve_novel_path,
-    restore_file_history,
-    shared_write_guard,
-    write_shared_file,
-)
+from novel_assistant.workspace import (FileConflictError, WorkspaceError, add_custom_agent, bootstrap_novel, chapter_relative, delete_novel_workspace, file_mtime, list_file_history, load_registry, read_file_history, read_for_agent, read_text, resolve_novel_path, restore_file_history, shared_write_guard, write_shared_file)
 
 router = APIRouter(prefix="/api/novels", tags=["novels"])
 logger = logging.getLogger(__name__)
@@ -918,20 +902,54 @@ def rewrite_chapter_selection(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    from novel_assistant.chapter_rewrite import preflight
+    """选区改稿：独立任务，不占用审稿对话。"""
+    from novel_assistant.chapter_rewrite import RewriteBusyError, start_rewrite
 
     novel = _owned_novel(novel_id, current_user, db)
     folder = _folder(request, current_user, novel)
     try:
-        task = preflight(folder, payload)
-        turn_id = _start_turn(request, current_user, db, folder, "review", "编辑器选区改稿", card_task=task)
-    except (ChatBusyError, ChapterConflictError) as exc:
+        return start_rewrite(
+            folder,
+            payload,
+            session_factory=request.app.state.session_factory,
+            fernet=request.app.state.fernet,
+            user_id=current_user.id,
+        )
+    except (RewriteBusyError, ChapterConflictError) as exc:
         raise HTTPException(status_code=409, detail=exc.message) from None
     except LlmError as exc:
         _raise_llm(exc)
     except WorkspaceError as exc:
         _raise_workspace(exc)
-    return {"agent_id": "review", "turn_id": turn_id, "accepted": True, "status": "running"}
+    raise HTTPException(status_code=500, detail="无法启动改稿")
+
+
+@router.get("/{novel_id}/chapters/rewrite/status")
+def rewrite_status(
+    novel_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    from novel_assistant.chapter_rewrite import get_state
+
+    novel = _owned_novel(novel_id, current_user, db)
+    return get_state(_folder(request, current_user, novel))
+
+
+@router.post("/{novel_id}/chapters/rewrite/stop")
+def rewrite_stop(
+    novel_id: str,
+    payload: ChatStopRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    from novel_assistant.chapter_rewrite import stop_rewrite
+
+    novel = _owned_novel(novel_id, current_user, db)
+    stopped = stop_rewrite(_folder(request, current_user, novel), turn_id=payload.turn_id)
+    return {"stopped": stopped, "turn_id": payload.turn_id}
 
 
 @router.put("/{novel_id}/chapters/content", response_model=ChapterSaveResponse)
@@ -1121,6 +1139,7 @@ async def import_file(
     request: Request,
     target: str = Form(...),
     file: UploadFile = File(...),
+    base_mtime: float | None = Form(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> NovelFilePublic:
@@ -1150,17 +1169,24 @@ async def import_file(
         raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=too_large)
     try:
         folder = _folder(request, current_user, novel)
-        # 导入到章节文件时也要走章节写入检查：写作智能体正在生成时不能覆盖。
-        guard = chapter_write_guard(folder) if chapter_relative(target) else None
+        # 目标已存在时必须带上页面看到的版本，避免用旧内容盖掉别处刚写的正文。
+        existing_mtime = file_mtime(folder, target)
+        if chapter_relative(target):
+            guard = chapter_write_guard(folder, base_mtime, require_mtime=True)
+        else:
+            if existing_mtime is not None and base_mtime is None:
+                raise WorkspaceError("文件已存在，请刷新页面后再导入")
+            guard = shared_write_guard(folder, base_mtime)
         saved = write_shared_file(
             folder,
             target,
             content,
             "导入",
             f"从文件 {file.filename or '未命名'} 导入到 {target}",
+            source="import",
             guard=guard,
         )
-    except ChapterConflictError as exc:
+    except (ChapterConflictError, FileConflictError) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message) from None
     except WorkspaceError as exc:
         _raise_workspace(exc)
@@ -1169,8 +1195,80 @@ async def import_file(
     return NovelFilePublic(path=target, content=saved)
 
 
+@router.post("/{novel_id}/export", status_code=status.HTTP_202_ACCEPTED)
+def start_export_novel(
+    novel_id: str,
+    request: Request,
+    format: str = Query(default="txt"),
+    part: str = Query(default="all"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """启动后台导出任务，返回 job_id；页面轮询进度，完成后再下载。"""
+    novel = _owned_novel(novel_id, current_user, db)
+    folder = _folder(request, current_user, novel)
+    chosen = None if part == "all" else part
+    try:
+        return export_jobs.start_export(folder, title=novel.title, format=format, part=chosen)
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    raise HTTPException(status_code=500, detail="无法启动导出")
+
+
+@router.get("/{novel_id}/export/{job_id}/status")
+def export_job_status(
+    novel_id: str,
+    job_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        return export_jobs.get_export_status(_folder(request, current_user, novel), job_id)
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    raise HTTPException(status_code=500, detail="无法读取导出进度")
+
+
+@router.post("/{novel_id}/export/{job_id}/cancel")
+def export_job_cancel(
+    novel_id: str,
+    job_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        cancelled = export_jobs.cancel_export(_folder(request, current_user, novel), job_id)
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    return {"cancelled": cancelled}
+
+
+@router.get("/{novel_id}/export/{job_id}/download")
+def export_job_download(
+    novel_id: str,
+    job_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    novel = _owned_novel(novel_id, current_user, db)
+    try:
+        payload, media, filename = export_jobs.download_export(
+            _folder(request, current_user, novel), job_id
+        )
+    except WorkspaceError as exc:
+        _raise_workspace(exc)
+    headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"}
+    return Response(content=payload, media_type=media, headers=headers)
+
+
+# 兼容旧前端：同步导出仍可用，但新页面应走后台任务。
 @router.get("/{novel_id}/export")
-def export_novel(
+def export_novel_legacy(
     novel_id: str,
     request: Request,
     format: str = Query(default="txt"),
@@ -1203,7 +1301,6 @@ def export_novel(
     except FileNotFoundError:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="要导出的部分不存在") from None
     except PdfFontMissingError as exc:
-        # 字体是部署期依赖：缺字体属于服务端暂不可用，返回可读提示而不是 500。
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=exc.message) from None
     headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"}
     return Response(content=payload, media_type=media, headers=headers)

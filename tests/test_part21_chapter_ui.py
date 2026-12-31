@@ -78,7 +78,7 @@ def test_chapters_page_merges_cards_and_body_into_one_list():
     assert ".chapter-card-cols" in css
     assert ".chapter-item-side" in css
     assert "flex-direction: row" not in css
-    assert "novel-assistant-v42" in (WEB / "sw.js").read_text(encoding="utf-8")
+    assert "novel-assistant-v44" in (WEB / "sw.js").read_text(encoding="utf-8")
 
 
 def test_card_only_chapter_reader_has_placeholder_and_action():

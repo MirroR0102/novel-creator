@@ -1209,6 +1209,29 @@ function appendChatBubble(log, item) {
   return bubble;
 }
 
+function filterLegacyRewriteMessages(messages) {
+  // 旧版选区改稿曾写入审稿对话；只隐藏能明确识别的改稿请求和仅含 replacement 的 JSON 结果。
+  const LEGACY = "编辑器选区改稿";
+  const hide = new Set();
+  for (let i = 0; i < messages.length; i++) {
+    const item = messages[i];
+    if (!item || item.role !== "user" || item.content !== LEGACY) continue;
+    hide.add(i);
+    const next = messages[i + 1];
+    if (!next || next.role !== "assistant") continue;
+    if (item.turn_id && next.turn_id && item.turn_id !== next.turn_id) continue;
+    try {
+      const parsed = JSON.parse(next.content || "");
+      if (parsed && typeof parsed === "object" && Object.keys(parsed).length === 1 && typeof parsed.replacement === "string") {
+        hide.add(i + 1);
+      }
+    } catch (err) {
+      // 不是 JSON 结果就只隐藏用户那一条。
+    }
+  }
+  return messages.filter((_, index) => !hide.has(index));
+}
+
 function paintChatLog(body, history, { keepPosition = false } = {}) {
   const pending = pendingForCurrent();
   const messages = history.messages || [];
@@ -1243,7 +1266,7 @@ function paintChatLog(body, history, { keepPosition = false } = {}) {
   if (!messages.length && !showOptimistic) {
     log.innerHTML = agentIntroHtml();
   }
-  messages.forEach((item) => appendChatBubble(log, item));
+  (state.agentId === "review" ? filterLegacyRewriteMessages(messages) : messages).forEach((item) => appendChatBubble(log, item));
   if (showOptimistic) {
     appendChatBubble(log, { role: "user", content: pending.message });
   }
@@ -2724,7 +2747,26 @@ function renderChapterEditor(body, info, path) {
       </div>
       <div class="chapter-editor" id="chapter-editor-wrap">
         <input id="chapter-title-input" class="chapter-title-input" type="text" maxlength="120" value="${escapeHtml(split.title || chapter.name)}" placeholder="章节标题，例如：第1章 启程" aria-label="章节标题" />
-        <textarea id="chapter-editor" spellcheck="false" placeholder="章节正文…"></textarea>
+                <div class="writing-toolbar" id="writing-toolbar" role="toolbar" aria-label="写作工具">
+          <button type="button" class="btn ghost small" data-md="bold" title="加粗（Markdown）">加粗</button>
+          <button type="button" class="btn ghost small" data-md="italic" title="斜体（Markdown）">斜体</button>
+          <button type="button" class="btn ghost small" data-md="heading" title="插入二级标题">标题</button>
+          <button type="button" class="btn ghost small" data-md="hr" title="插入分隔线">分隔线</button>
+          <button type="button" class="btn ghost small" data-md="quote" title="插入引用">引用</button>
+          <span class="toolbar-sep" aria-hidden="true"></span>
+          <button type="button" class="btn ghost small" id="find-toggle" aria-expanded="false">查找</button>
+          <button type="button" class="btn ghost small" id="visual-toggle" aria-pressed="true">源码</button>
+        </div>
+        <div class="editor-findbar" id="editor-findbar" hidden>
+          <input id="find-input" type="search" placeholder="查找…" aria-label="查找" />
+          <input id="replace-input" type="search" placeholder="替换为…" aria-label="替换为" />
+          <button type="button" class="btn secondary small" id="find-next">下一个</button>
+          <button type="button" class="btn secondary small" id="replace-one">替换</button>
+          <button type="button" class="btn secondary small" id="replace-all">全部替换</button>
+          <span class="muted" id="find-count"></span>
+        </div>
+        <textarea id="chapter-editor" class="chapter-source" spellcheck="false" placeholder="章节正文…" hidden></textarea>
+        <div id="chapter-visual" class="chapter-visual" contenteditable="true" role="textbox" aria-multiline="true" aria-label="章节正文" spellcheck="false"></div>
         <div class="chapter-editor-meta muted">
           <span id="editor-words"></span>
           <span>正文会自动保存到 ${escapeHtml(chapter.name)}.md；手动保存或完成编辑后更新字数、进度与写作卡核对。</span>
@@ -2770,6 +2812,8 @@ function renderChapterEditor(body, info, path) {
   };
   const syncDraft = () => { state.chapterDraft = composeChapterContent(titleInput.value, editor.value); };
   editor.value = split.body;
+  bindWritingToolbar(body, editor);
+  setupVisualChapterEditor(body, editor);
   const rewrite = bindSelectionRewrite(body, editor, path, saveBtn, updateWords) || {};
   const rewriteRunning = () => Boolean(rewrite.isRunning && rewrite.isRunning());
   const applyPrefs = () => {
@@ -2951,28 +2995,405 @@ function renderChapterEditor(body, info, path) {
   });
 }
 
-async function watchRewriteStream(base, signal, onEvent) {
-  const response = await fetch(`${base}/chat/review/stream`, { headers: authHeaders(), signal });
-  if (!response.ok || !response.body) return;
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) return;
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
-      let boundary;
-      while ((boundary = buffer.indexOf("\n\n")) >= 0) {
-        const event = parseSseChunk(buffer.slice(0, boundary));
-        buffer = buffer.slice(boundary + 2);
-        if (event) onEvent(event);
+
+function escapeEditorHtml(text) {
+  return String(text).replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  }[ch]));
+}
+
+function inlineMarkdownToHtml(text) {
+  let out = "";
+  let i = 0;
+  const source = String(text || "");
+  while (i < source.length) {
+    if (source.startsWith("**", i)) {
+      const end = source.indexOf("**", i + 2);
+      if (end > i + 2) {
+        out += `<strong>${inlineMarkdownToHtml(source.slice(i + 2, end))}</strong>`;
+        i = end + 2;
+        continue;
       }
     }
-  } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
+    if (source[i] === "*" && source[i + 1] !== "*") {
+      const end = source.indexOf("*", i + 1);
+      if (end > i + 1 && source[end + 1] !== "*") {
+        out += `<em>${inlineMarkdownToHtml(source.slice(i + 1, end))}</em>`;
+        i = end + 1;
+        continue;
+      }
+    }
+    out += escapeEditorHtml(source[i]);
+    i += 1;
   }
+  return out;
+}
+
+function markdownToVisualHtml(markdown) {
+  const lines = String(markdown || "").split("\n");
+  return lines.map((line) => {
+    if (/^\s*---\s*$/.test(line)) return '<hr data-md="hr">';
+    const heading = line.match(/^(#{1,3})\s+(.*)$/);
+    if (heading) {
+      const level = heading[1].length;
+      return `<h${level} data-level="${level}">${inlineMarkdownToHtml(heading[2])}</h${level}>`;
+    }
+    if (line.startsWith("> ")) return `<blockquote>${inlineMarkdownToHtml(line.slice(2))}</blockquote>`;
+    if (line.startsWith(">")) return `<blockquote>${inlineMarkdownToHtml(line.slice(1))}</blockquote>`;
+    if (line === "") return "<p><br></p>";
+    return `<p>${inlineMarkdownToHtml(line)}</p>`;
+  }).join("");
+}
+
+function inlineHtmlToMarkdown(node) {
+  if (node.nodeType === Node.TEXT_NODE) return String(node.nodeValue || "").replace(/\u00a0/g, " ");
+  if (node.nodeType !== Node.ELEMENT_NODE) return "";
+  const tag = node.tagName.toLowerCase();
+  if (tag === "br") {
+    const parent = node.parentElement;
+    if (parent && parent.childNodes.length === 1) return "";
+    return "\n";
+  }
+  const inner = Array.from(node.childNodes).map(inlineHtmlToMarkdown).join("");
+  if (tag === "strong" || tag === "b") return inner ? `**${inner}**` : "";
+  if (tag === "em" || tag === "i") return inner ? `*${inner}*` : "";
+  return inner;
+}
+
+function visualHtmlToMarkdown(root) {
+  const blocks = [];
+  const children = Array.from(root.childNodes);
+  if (!children.length) return "";
+  children.forEach((node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const text = String(node.nodeValue || "").replace(/\u00a0/g, " ");
+      if (text) blocks.push(text);
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const tag = node.tagName.toLowerCase();
+    if (tag === "hr") {
+      blocks.push("---");
+      return;
+    }
+    if (tag === "br") {
+      blocks.push("");
+      return;
+    }
+    const text = inlineHtmlToMarkdown(node);
+    if (/^h[1-3]$/.test(tag)) {
+      const level = Number(node.dataset.level || tag[1]);
+      blocks.push(`${"#".repeat(level)} ${text}`);
+      return;
+    }
+    if (tag === "blockquote") {
+      blocks.push(`> ${text}`);
+      return;
+    }
+    blocks.push(text);
+  });
+  return blocks.join("\n");
+}
+
+function visibleOffsetIn(root, node, offset) {
+  if (!node) return 0;
+  let count = 0;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let current = walker.nextNode();
+  while (current) {
+    if (current === node) return count + offset;
+    count += current.nodeValue.length;
+    current = walker.nextNode();
+  }
+  if (node.nodeType === Node.ELEMENT_NODE) {
+    const children = Array.from(node.childNodes);
+    const anchor = children[offset] || null;
+    if (!anchor) {
+      if (node === root) return root.innerText ? root.innerText.replace(/\n/g, "").length : count;
+      return count;
+    }
+    if (anchor.nodeType === Node.TEXT_NODE) {
+      return visibleOffsetIn(root, anchor, 0);
+    }
+    return visibleOffsetIn(root, anchor, 0);
+  }
+  return count;
+}
+
+function markdownOffsetAt(root, targetNode, targetOffset) {
+  let md = 0;
+  let found = false;
+  const blocks = Array.from(root.childNodes);
+  const visit = (node) => {
+    if (found) return;
+    if (node === targetNode && node.nodeType === Node.TEXT_NODE) {
+      md += targetOffset;
+      found = true;
+      return;
+    }
+    if (node.nodeType === Node.TEXT_NODE) {
+      md += String(node.nodeValue || "").replace(/\u00a0/g, " ").length;
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const tag = node.tagName.toLowerCase();
+    if (tag === "br") return;
+    if (node === targetNode) {
+      const children = Array.from(node.childNodes);
+      const marker = (tag === "strong" || tag === "b") ? 2 : (tag === "em" || tag === "i") ? 1 : 0;
+      md += marker;
+      for (let i = 0; i < targetOffset && i < children.length; i += 1) visit(children[i]);
+      found = true;
+      return;
+    }
+    const marker = (tag === "strong" || tag === "b") ? 2 : (tag === "em" || tag === "i") ? 1 : 0;
+    md += marker;
+    for (const child of Array.from(node.childNodes)) visit(child);
+    if (!found) md += marker;
+  };
+  if (targetNode === root) {
+    for (let index = 0; index < targetOffset && index < blocks.length; index += 1) {
+      if (index > 0) md += 1;
+      const node = blocks[index];
+      if (index > 0) {
+        // newline already counted by the separator before this block when index > 0
+      }
+      visit(node);
+    }
+    if (targetOffset > 0) {
+      // separators: one newline before each block after the first, included when visiting later blocks
+    }
+    found = true;
+    return md;
+  }
+  for (let index = 0; index < blocks.length; index += 1) {
+    if (index > 0) md += 1;
+    const node = blocks[index];
+    if (node.nodeType === Node.TEXT_NODE) {
+      visit(node);
+    } else if (node.nodeType === Node.ELEMENT_NODE) {
+      const tag = node.tagName.toLowerCase();
+      if (tag === "hr") {
+        if (node === targetNode) { found = true; return md; }
+        md += 3;
+        continue;
+      }
+      if (/^h[1-3]$/.test(tag)) md += Number(node.dataset.level || tag[1]) + 1;
+      else if (tag === "blockquote") md += 2;
+      visit(node);
+    }
+    if (found) return md;
+  }
+  return md;
+}
+
+function syncVisualSelectionToTextarea(visual, editor) {
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0) return;
+  if (!visual.contains(selection.anchorNode) || !visual.contains(selection.focusNode)) return;
+  const anchorMd = markdownOffsetAt(visual, selection.anchorNode, selection.anchorOffset);
+  const focusMd = markdownOffsetAt(visual, selection.focusNode, selection.focusOffset);
+  editor.selectionStart = Math.min(anchorMd, focusMd);
+  editor.selectionEnd = Math.max(anchorMd, focusMd);
+  visual._lastSelection = { start: editor.selectionStart, end: editor.selectionEnd };
+}
+
+function setupVisualChapterEditor(body, editor) {
+  const visual = body.querySelector("#chapter-visual");
+  const toggle = body.querySelector("#visual-toggle");
+  if (!visual || !editor) return;
+  let visualMode = true;
+  let syncing = false;
+  const renderVisual = () => {
+    visual.innerHTML = markdownToVisualHtml(editor.value);
+  };
+  const pushVisualToTextarea = () => {
+    const next = visualHtmlToMarkdown(visual);
+    if (editor.value === next) return;
+    syncing = true;
+    editor.value = next;
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    syncing = false;
+  };
+  const showMode = () => {
+    visual.hidden = !visualMode;
+    editor.hidden = visualMode;
+    editor.classList.toggle("source-hidden", visualMode);
+    if (toggle) {
+      toggle.textContent = visualMode ? "源码" : "稿纸";
+      toggle.setAttribute("aria-pressed", String(visualMode));
+    }
+  };
+  renderVisual();
+  showMode();
+  visual.addEventListener("input", () => {
+    pushVisualToTextarea();
+    syncVisualSelectionToTextarea(visual, editor);
+  });
+  visual.addEventListener("keyup", () => syncVisualSelectionToTextarea(visual, editor));
+  visual.addEventListener("mouseup", () => syncVisualSelectionToTextarea(visual, editor));
+  visual.addEventListener("paste", (event) => {
+    event.preventDefault();
+    const text = (event.clipboardData || window.clipboardData).getData("text/plain");
+    document.execCommand("insertText", false, text);
+  });
+  editor.addEventListener("input", () => {
+    if (syncing || visualMode) return;
+    renderVisual();
+  });
+  if (toggle) {
+    toggle.addEventListener("click", () => {
+      if (visualMode) pushVisualToTextarea();
+      else renderVisual();
+      visualMode = !visualMode;
+      showMode();
+      if (visualMode) visual.focus();
+      else editor.focus();
+    });
+  }
+  body.querySelector("#writing-toolbar")?.addEventListener("mousedown", (event) => {
+    if (event.target.closest("button")) event.preventDefault();
+  });
+  visual._applyFormat = (action) => {
+    visual.focus();
+    if (action === "bold") document.execCommand("bold");
+    else if (action === "italic") document.execCommand("italic");
+    else if (action === "heading") document.execCommand("formatBlock", false, "h2");
+    else if (action === "quote") document.execCommand("formatBlock", false, "blockquote");
+    else if (action === "hr") document.execCommand("insertHorizontalRule");
+    const heading = visual.querySelector("h2:not([data-level])");
+    if (heading) heading.dataset.level = "2";
+    pushVisualToTextarea();
+    syncVisualSelectionToTextarea(visual, editor);
+  };
+  visual._isVisualMode = () => visualMode;
+  visual._refreshFromSource = () => {
+    if (visualMode) renderVisual();
+  };
+  return visual;
+}
+
+function bindWritingToolbar(body, editor) {
+  const toolbar = body.querySelector("#writing-toolbar");
+  const findbar = body.querySelector("#editor-findbar");
+  if (!toolbar || !editor) return;
+  const wrapSelection = (before, after = before) => {
+    const start = editor.selectionStart;
+    const end = editor.selectionEnd;
+    const value = editor.value;
+    const selected = value.slice(start, end);
+    editor.value = value.slice(0, start) + before + selected + after + value.slice(end);
+    const cursor = start + before.length + selected.length + after.length;
+    editor.focus();
+    if (selected) {
+      editor.selectionStart = start;
+      editor.selectionEnd = cursor;
+    } else {
+      editor.selectionStart = editor.selectionEnd = start + before.length;
+    }
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  const insertLine = (prefix) => {
+    const start = editor.selectionStart;
+    const value = editor.value;
+    const lineStart = value.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+    editor.value = value.slice(0, lineStart) + prefix + value.slice(lineStart);
+    editor.focus();
+    editor.selectionStart = editor.selectionEnd = start + prefix.length;
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  toolbar.addEventListener("click", (event) => {
+    const btn = event.target.closest("[data-md]");
+    if (!btn || editor.disabled) return;
+    const action = btn.getAttribute("data-md");
+    const visual = body.querySelector("#chapter-visual");
+    if (visual && visual._isVisualMode && visual._isVisualMode() && visual._applyFormat) {
+      visual._applyFormat(action);
+      return;
+    }
+    if (action === "bold") wrapSelection("**");
+    else if (action === "italic") wrapSelection("*");
+    else if (action === "heading") insertLine("## ");
+    else if (action === "hr") wrapSelection("\n\n---\n\n", "");
+    else if (action === "quote") insertLine("> ");
+  });
+  const findToggle = body.querySelector("#find-toggle");
+  const findInput = body.querySelector("#find-input");
+  const replaceInput = body.querySelector("#replace-input");
+  const findCount = body.querySelector("#find-count");
+  let lastFind = "";
+  const updateCount = () => {
+    const q = (findInput.value || "");
+    if (!q) { findCount.textContent = ""; return; }
+    let count = 0;
+    let from = 0;
+    const hay = editor.value;
+    while (q && from <= hay.length) {
+      const at = hay.indexOf(q, from);
+      if (at < 0) break;
+      count += 1;
+      from = at + Math.max(q.length, 1);
+      if (count > 999) break;
+    }
+    findCount.textContent = count ? ("共 " + count + " 处") : "无匹配";
+  };
+  const findNext = () => {
+    const q = findInput.value || "";
+    if (!q) return;
+    const hay = editor.value;
+    const from = editor.selectionEnd === editor.selectionStart && lastFind === q
+      ? editor.selectionEnd
+      : editor.selectionEnd;
+    let at = hay.indexOf(q, from);
+    if (at < 0) at = hay.indexOf(q, 0);
+    if (at < 0) { findCount.textContent = "无匹配"; return; }
+    editor.focus();
+    editor.selectionStart = at;
+    editor.selectionEnd = at + q.length;
+    lastFind = q;
+    updateCount();
+  };
+  findToggle.addEventListener("click", () => {
+    const open = findbar.hidden;
+    findbar.hidden = !open;
+    findToggle.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) { findInput.focus(); updateCount(); }
+  });
+  body.querySelector("#find-next").addEventListener("click", findNext);
+  findInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") { event.preventDefault(); findNext(); }
+  });
+  findInput.addEventListener("input", updateCount);
+  body.querySelector("#replace-one").addEventListener("click", () => {
+    const q = findInput.value || "";
+    if (!q || editor.disabled) return;
+    const start = editor.selectionStart;
+    const end = editor.selectionEnd;
+    if (editor.value.slice(start, end) !== q) { findNext(); return; }
+    const replacement = replaceInput.value || "";
+    editor.value = editor.value.slice(0, start) + replacement + editor.value.slice(end);
+    editor.selectionStart = start;
+    editor.selectionEnd = start + replacement.length;
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    const visualOne = body.querySelector("#chapter-visual");
+    if (visualOne && visualOne._refreshFromSource) visualOne._refreshFromSource();
+    updateCount();
+  });
+  body.querySelector("#replace-all").addEventListener("click", () => {
+    const q = findInput.value || "";
+    if (!q || editor.disabled) return;
+    const replacement = replaceInput.value || "";
+    if (!editor.value.includes(q)) { findCount.textContent = "无匹配"; return; }
+    editor.value = editor.value.split(q).join(replacement);
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    const visualAll = body.querySelector("#chapter-visual");
+    if (visualAll && visualAll._refreshFromSource) visualAll._refreshFromSource();
+    updateCount();
+  });
 }
 
 function bindSelectionRewrite(body, editor, path, saveBtn, updateWords) {
@@ -3010,7 +3431,7 @@ function bindSelectionRewrite(body, editor, path, saveBtn, updateWords) {
     if (!turnId) return;
     stopBtn.disabled = true;
     try {
-      await api(`${base}/chat/review/stop`, {
+      await api(`${base}/chapters/rewrite/stop`, {
         method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ turn_id: turnId }),
       });
@@ -3026,14 +3447,28 @@ function bindSelectionRewrite(body, editor, path, saveBtn, updateWords) {
       return;
     }
     editor.value = item.draft.slice(0, item.start) + item.replacement + item.draft.slice(item.end);
+    const visualAccepted = body.querySelector("#chapter-visual");
+    if (visualAccepted && visualAccepted._refreshFromSource) visualAccepted._refreshFromSource();
     syncDraft();
     invalidate();
     comparison.hidden = true;
     updateWords();
     status.textContent = "已仅替换所选段落；请保存修改。";
   });
+  startBtn.addEventListener("mousedown", (event) => event.preventDefault());
+  acceptBtn.addEventListener("mousedown", (event) => event.preventDefault());
   startBtn.addEventListener("click", async () => {
     if (running || !current()) return;
+    const visualNow = body.querySelector("#chapter-visual");
+    if (visualNow && visualNow._isVisualMode && visualNow._isVisualMode()) {
+      const selection = window.getSelection();
+      if (selection && selection.anchorNode && visualNow.contains(selection.anchorNode)) {
+        syncVisualSelectionToTextarea(visualNow, editor);
+      } else if (visualNow._lastSelection) {
+        editor.selectionStart = visualNow._lastSelection.start;
+        editor.selectionEnd = visualNow._lastSelection.end;
+      }
+    }
     const start = editor.selectionStart;
     const end = editor.selectionEnd;
     const bodyDraft = editor.value;
@@ -3043,7 +3478,7 @@ function bindSelectionRewrite(body, editor, path, saveBtn, updateWords) {
     const endCp = Array.from(prefix).length + Array.from(bodyDraft.slice(0, end)).length;
     const instruction = body.querySelector("#rewrite-instruction").value.trim();
     if (!instruction || !bodyDraft.slice(start, end).trim() || Array.from(bodyDraft.slice(start, end)).length > 12000) {
-      status.textContent = "请选择 1 至 12000 字正文，并输入改稿要求。";
+      status.textContent = "请先选中 1 至 12000 字正文，并填写改稿要求。";
       return;
     }
     invalidate();
@@ -3052,7 +3487,6 @@ function bindSelectionRewrite(body, editor, path, saveBtn, updateWords) {
     startBtn.disabled = saveBtn.disabled = true;
     comparison.hidden = true;
     status.textContent = "正在提交改稿任务…";
-    const controller = new AbortController();
     let monitor;
     try {
       const task = await api(`${base}/chapters/rewrite`, {
@@ -3064,17 +3498,18 @@ function bindSelectionRewrite(body, editor, path, saveBtn, updateWords) {
       turnId = task.turn_id;
       if (!current()) return;
       stopBtn.disabled = false;
-      monitor = setInterval(() => { if (!current()) controller.abort(); }, 500);
-      watchRewriteStream(base, controller.signal, (event) => {
-        if (current() && event.type === "progress") status.textContent = event.text;
-      }).catch(() => {});
+      monitor = setInterval(() => { if (!current()) { /* leave */ } }, 500);
       const deadline = Date.now() + 30 * 60 * 1000;
       while (current() && Date.now() < deadline) {
-        const history = await api(`${base}/chat/review`, { headers: authHeaders() });
+        const stateResp = await api(`${base}/chapters/rewrite/status`, { headers: authHeaders() });
         if (!current()) return;
-        const final = history.messages.find((message) => message.turn_id === turnId && message.kind === "final" && message.role === "assistant");
-        if (final) {
-          const result = JSON.parse(final.content);
+        if (stateResp.turn_id && stateResp.turn_id !== turnId && stateResp.status === "running") {
+          await new Promise((resolve) => setTimeout(resolve, 800));
+          continue;
+        }
+        if (stateResp.status === "done" && stateResp.turn_id === turnId) {
+          const result = stateResp.result || {};
+          if (typeof result.replacement !== "string") throw new Error("改稿结果无效，请重试。");
           if (revision !== capturedRevision || fullDraft() !== draft || editor.selectionStart !== start || editor.selectionEnd !== end) {
             status.textContent = "正文或选区已变化，旧建议不会被采纳；请重新生成。";
             return;
@@ -3087,18 +3522,26 @@ function bindSelectionRewrite(body, editor, path, saveBtn, updateWords) {
           status.textContent = "请对比原文与改稿，可采纳或放弃。";
           return;
         }
-        if (history.turn_id !== turnId || history.status !== "running") {
-          throw new Error(history.error || "生成已停止或中断，正文未变，可重试。");
+        if (stateResp.status === "cancelled" && stateResp.turn_id === turnId) {
+          status.textContent = "已停止生成。";
+          return;
         }
-        status.textContent = history.progress || "正在生成改稿建议…";
-        await new Promise((resolve) => setTimeout(resolve, 1500));
+        if (stateResp.status === "error" && stateResp.turn_id === turnId) {
+          throw new Error(stateResp.error || "改稿失败，请重试。");
+        }
+        if (stateResp.status === "interrupted" && stateResp.turn_id === turnId) {
+          throw new Error(stateResp.progress || "生成可能已中断，请重试。");
+        }
+        if (stateResp.status === "running") {
+          status.textContent = stateResp.progress || "正在生成改稿建议…";
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1000));
       }
       if (current()) throw new Error("等待超时，正文未变，请稍后重试。");
     } catch (err) {
       if (current()) status.textContent = `${err.message} 正文已保留，可重试。`;
     } finally {
       clearInterval(monitor);
-      controller.abort();
       running = false;
       turnId = "";
       if (current()) { startBtn.disabled = saveBtn.disabled = false; stopBtn.disabled = true; }
@@ -3106,6 +3549,7 @@ function bindSelectionRewrite(body, editor, path, saveBtn, updateWords) {
   });
   return { isRunning: () => running };
 }
+
 
 async function downloadChapter(chapter) {
   try {
@@ -3388,6 +3832,20 @@ async function importSharedFile(event) {
   const form = new FormData();
   form.append("target", target);
   form.append("file", file);
+  // 页面当前看到的版本：已存在的文件带上 mtime，后端才能发现导入期间的冲突。
+  // 共享资料列表不带修改时间，导入前重新读取目标文件当前版本，避免漏传后被拒绝。
+  let knownMtime = null;
+  try {
+    const currentFile = await api(`/api/novels/${state.novel.id}/files/${encodePath(target)}`, { headers: authHeaders() });
+    if (currentFile && typeof currentFile.mtime === "number") knownMtime = currentFile.mtime;
+  } catch (err) {
+    if (err.authExpired) {
+      fail("登录已过期，请重新登录后再上传一次");
+      return;
+    }
+    // 目标还不存在时可以不带版本，直接导入。
+  }
+  if (typeof knownMtime === "number") form.append("base_mtime", String(knownMtime));
   try {
     await api(`/api/novels/${state.novel.id}/import`, {
       method: "POST",
@@ -3434,7 +3892,10 @@ async function openExportDialog() {
         </div>
         <div class="export-status" data-status hidden>
           <span data-status-text></span>
-          <div class="export-progress" role="progressbar" aria-label="导出中"></div>
+          <div class="export-progress-track" hidden data-progress-track>
+            <div class="export-progress-bar" data-progress-bar style="width:0%"></div>
+          </div>
+          <p class="muted" data-progress-detail hidden></p>
         </div>
         <div class="error" data-error></div>
         <div class="row modal-actions">
@@ -3458,13 +3919,23 @@ async function openExportDialog() {
     if (event.key === "Escape") close();
   };
   // 取消只有一个入口：按钮、Esc、点遮罩都走这里，进行中的请求立刻中止。
+  let exportJobId = "";
+  let cancelRequested = false;
   const close = () => {
     if (closed) return;
     closed = true;
     document.removeEventListener("keydown", onKey);
+    cancelRequested = true;
     if (controller) {
       controller.abort();
       controller = null;
+    }
+    // 页面明确取消时通知服务端停止生成；网络抖动不走这条路径。
+    if (exportJobId) {
+      api(`/api/novels/${state.novel.id}/export/${exportJobId}/cancel`, {
+        method: "POST",
+        headers: authHeaders(),
+      }).catch(() => {});
     }
     mask.remove();
   };
@@ -3500,6 +3971,9 @@ async function openExportDialog() {
     scopeHint.textContent = "章节列表没加载出来，仍可导出整本小说。";
   }
 
+    const progressTrack = mask.querySelector("[data-progress-track]");
+  const progressBar = mask.querySelector("[data-progress-bar]");
+  const progressDetail = mask.querySelector("[data-progress-detail]");
   startBtn.addEventListener("click", async () => {
     if (controller) return;
     const part = scopeSelect.value;
@@ -3507,74 +3981,113 @@ async function openExportDialog() {
     const item = EXPORT_FORMATS.find((entry) => entry.id === formatSelect.value) || EXPORT_FORMATS[0];
     errorNode.textContent = "";
     startBtn.disabled = true;
+    cancelRequested = false;
+    exportJobId = "";
     statusText.textContent = `正在生成 ${exportFormatShort(item)}…`;
     statusNode.hidden = false;
+    progressTrack.hidden = false;
+    progressDetail.hidden = false;
+    progressBar.style.width = "0%";
+    progressDetail.textContent = "已处理 0 行";
     controller = new AbortController();
     try {
-      await runExport(item.id, part, label, { controller });
+      await runExport(item.id, part, label, {
+        shouldCancel: () => cancelRequested || closed,
+        onJob: (jobId) => { exportJobId = jobId; },
+        onProgress: (progress) => {
+          if (!statusNode.isConnected) return;
+          const percent = Math.max(0, Math.min(100, Number(progress.percent) || 0));
+          progressBar.style.width = `${percent}%`;
+          statusText.textContent = progress.message || `正在生成 ${exportFormatShort(item)}…`;
+          if (progress.total_units) {
+            progressDetail.textContent = `已处理 ${progress.done_units || 0}/${progress.total_units} 行（${percent}%）`;
+          } else {
+            progressDetail.textContent = progress.message || `进度 ${percent}%`;
+          }
+        },
+      });
       controller = null;
+      exportJobId = "";
       statusNode.hidden = true;
       close();
       showToast("已开始下载，请查看浏览器的下载记录");
     } catch (err) {
-      // 用户自己取消（Esc / 遮罩 / 取消按钮）不报错。
       if (closed || (err && err.name === "AbortError")) return;
       controller = null;
       statusNode.hidden = true;
       startBtn.disabled = false;
       const message = err.message || "导出失败";
-      // 弹窗还在就写在弹窗里；已经被关掉时写到当前页面的错误区，不能写进已移除的节点。
       if (errorNode.isConnected) errorNode.textContent = message;
       else setError(message);
     }
   });
 }
 
-async function runExport(format, part, label, { controller = null } = {}) {
+async function runExport(format, part, label, { onProgress = null, onJob = null, shouldCancel = null } = {}) {
   const item = EXPORT_FORMATS.find((entry) => entry.id === format) || EXPORT_FORMATS[0];
   const params = new URLSearchParams({ format: item.id });
   if (part) params.set("part", part);
-  const active = controller || new AbortController();
-  let timedOut = false;
-  // PDF 等格式可能生成很久：超时后提示失败并恢复按钮，不让界面一直卡在进行中。
-  const timer = setTimeout(() => {
-    timedOut = true;
-    active.abort();
-  }, EXPORT_TIMEOUT_MS);
-  try {
-    const response = await fetch(`/api/novels/${state.novel.id}/export?${params.toString()}`, {
-      headers: authHeaders(),
-      signal: active.signal,
-    });
-    if (!response.ok) {
-      // 导出失败时后端会给出具体原因（例如服务器缺 PDF 中文字体），优先显示它。
-      let message = "导出失败，请稍后重试";
+  const started = await api(`/api/novels/${state.novel.id}/export?${params.toString()}`, {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  const jobId = started.job_id;
+  if (onJob) onJob(jobId);
+  const deadline = Date.now() + EXPORT_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    if (shouldCancel && shouldCancel()) {
       try {
-        const payload = await response.json();
-        const detail = payload && payload.detail;
-        if (typeof detail === "string" && detail) message = detail;
+        await api(`/api/novels/${state.novel.id}/export/${jobId}/cancel`, {
+          method: "POST",
+          headers: authHeaders(),
+        });
       } catch (err) {
-        // 非 JSON 响应（例如网关错误页）保留通用提示。
+        // 取消请求失败也继续结束本地等待。
       }
-      throw new Error(message);
+      const err = new Error("已取消导出");
+      err.name = "AbortError";
+      throw err;
     }
-    const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    const suffix = part ? ` · ${label || part.split("/").pop().replace(/\.md$/, "")}` : "";
-    link.href = url;
-    link.download = `${state.novel.title}${suffix}.${item.ext}`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    // 延迟释放，避免部分浏览器（尤其 Safari/iOS）下载还没开始就失效。
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
-  } catch (err) {
-    if (timedOut) throw new Error(`导出超时（超过 ${EXPORT_TIMEOUT_MS / 1000} 秒），请稍后重试`);
-    throw err;
-  } finally {
-    clearTimeout(timer);
+    const progress = await api(`/api/novels/${state.novel.id}/export/${jobId}/status`, {
+      headers: authHeaders(),
+    });
+    if (onProgress) onProgress(progress);
+    if (progress.status === "done" && progress.download_ready) {
+      const response = await fetch(`/api/novels/${state.novel.id}/export/${jobId}/download`, {
+        headers: authHeaders(),
+      });
+      if (!response.ok) {
+        let message = "下载导出文件失败，请稍后重试";
+        try {
+          const payload = await response.json();
+          const detail = payload && payload.detail;
+          if (typeof detail === "string" && detail) message = detail;
+        } catch (err) {}
+        throw new Error(message);
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      const suffix = part ? ` · ${label || part.split("/").pop().replace(/\.md$/, "")}` : "";
+      link.href = url;
+      link.download = `${state.novel.title}${suffix}.${item.ext}`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      return progress;
+    }
+    if (progress.status === "cancelled") {
+      const err = new Error("已取消导出");
+      err.name = "AbortError";
+      throw err;
+    }
+    if (progress.status === "error" || progress.status === "failed") {
+      throw new Error(progress.error || "导出失败，请稍后重试");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 800));
   }
+  throw new Error(`导出超时（超过 ${EXPORT_TIMEOUT_MS / 1000} 秒），请稍后重试`);
 }
 
 function openFileHistoryDialog(path) {
